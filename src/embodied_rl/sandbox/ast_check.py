@@ -58,38 +58,45 @@ FORBIDDEN_ATTRS = frozenset(
     }
 )
 
-_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?([^\n]*)\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
-def extract_code(raw_text: str) -> str:
-    """Extract the final Controller Python code block from free-form model output.
+def parse_code_intent(raw_text: str) -> tuple[str, str]:
+    """Extract the final Controller code block AND its intent ('probe' or 'submit').
 
-    Preserves full flexibility for the model to reason before/after the code (including
-    <think>...</think> blocks or multiple draft code blocks). Preference order:
-      1. Last fenced block outside <think> that defines `class Controller`.
-      2. Last fenced block outside <think> (any Python block).
-      3. Last fenced block anywhere in raw_text (fallback if only inside <think>).
-      4. Raw text stripped (if model emitted bare code without fences).
+    Intent is 'probe' when the selected fence header contains '# probe' (e.g.
+    ```` ```python # probe ````) or its first non-empty line is `# probe`; otherwise 'submit'.
     """
     cleaned = _THINK_BLOCK_RE.sub("", raw_text)
-    blocks = [m.group(1).strip() for m in _CODE_BLOCK_RE.finditer(cleaned) if m.group(1).strip()]
 
-    controller_blocks = [b for b in blocks if "class Controller" in b]
-    if controller_blocks:
-        return controller_blocks[-1]
-    if blocks:
-        return blocks[-1]
+    def _pick(text: str) -> tuple[str, str] | None:
+        matches = [(m.group(1) or "", m.group(2).strip()) for m in _CODE_BLOCK_RE.finditer(text) if m.group(2).strip()]
+        if not matches:
+            return None
+        ctrl = [pair for pair in matches if "class Controller" in pair[1]]
+        header, body = ctrl[-1] if ctrl else matches[-1]
+        first_line = next((ln.strip().lower() for ln in body.splitlines() if ln.strip()), "")
+        is_probe = ("# probe" in header.lower()) or (first_line == "# probe") or first_line.startswith("# probe ")
+        return body, ("probe" if is_probe else "submit")
 
-    # Fallback: check full raw_text in case fences appeared before an unclosed </think>
-    all_blocks = [m.group(1).strip() for m in _CODE_BLOCK_RE.finditer(raw_text) if m.group(1).strip()]
-    all_ctrl = [b for b in all_blocks if "class Controller" in b]
-    if all_ctrl:
-        return all_ctrl[-1]
-    if all_blocks:
-        return all_blocks[-1]
+    picked = _pick(cleaned)
+    if picked is not None:
+        return picked
+    picked_all = _pick(raw_text)
+    if picked_all is not None:
+        return picked_all
 
-    return cleaned.strip()
+    stripped = cleaned.strip()
+    first_line = next((ln.strip().lower() for ln in stripped.splitlines() if ln.strip()), "")
+    is_probe = (first_line == "# probe") or first_line.startswith("# probe ")
+    return stripped, ("probe" if is_probe else "submit")
+
+
+def extract_code(raw_text: str) -> str:
+    """Extract the final Controller Python code block from free-form model output."""
+    code, _ = parse_code_intent(raw_text)
+    return code
 
 
 def validate_controller_code(

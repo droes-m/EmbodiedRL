@@ -116,6 +116,7 @@ class SandboxedControllerClient:
         self._profile_file: Path | None = None
         self._episode_start: float = 0.0
         self.last_error_prints: tuple[str, ...] = ()
+        self.last_debug: str | None = None
 
     def __enter__(self) -> SandboxedControllerClient:
         env = {
@@ -127,6 +128,7 @@ class SandboxedControllerClient:
             "VECLIB_MAXIMUM_THREADS": "1",
         }
         cmd = [sys.executable, "-I", "-u", str(WORKER_SCRIPT)]
+        preexec = None
         if self.use_seatbelt:
             profile_text = _build_seatbelt_profile()
             fd, path_str = tempfile.mkstemp(prefix="embodied_rl_", suffix=".sb")
@@ -134,6 +136,11 @@ class SandboxedControllerClient:
                 f.write(profile_text)
             self._profile_file = Path(path_str)
             cmd = [SANDBOX_EXEC, "-f", path_str, *cmd]
+        elif sys.platform.startswith("linux"):
+            from embodied_rl.sandbox.linux_seccomp import drop_root_privileges_linux
+
+            env["EMBODIED_RL_LINUX_SECCOMP"] = "1"
+            preexec = drop_root_privileges_linux
 
         self._proc = subprocess.Popen(
             cmd,
@@ -144,6 +151,7 @@ class SandboxedControllerClient:
             env=env,
             cwd="/tmp",
             bufsize=1,
+            preexec_fn=preexec,
         )
         resp = self._rpc(
             {"cmd": "load", "code": self.code, "capture_prints": self.capture_prints},
@@ -246,6 +254,8 @@ class SandboxedControllerClient:
         if not resp.get("ok"):
             self.last_error_prints = tuple(resp.get("prints") or ())
             raise SandboxError(resp.get("error_type", "runtime_error"), resp.get("error", "act() failed"))
+
+        self.last_debug = resp.get("debug") if isinstance(resp.get("debug"), str) else None
 
         action = resp.get("action")
         if not isinstance(action, list) or len(action) != self.action_dim:

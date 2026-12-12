@@ -1,0 +1,120 @@
+"""Tests for 2A Curriculum, Stage 2 Harness (H4/H5), Linux seccomp-bpf, and Colab backend."""
+
+from __future__ import annotations
+
+from embodied_rl.eval import evaluate_controller, format_simulator_feedback, probe_controller
+from embodied_rl.eval.reference_controllers import REFERENCE_ARM3D_PEG_CODE
+from embodied_rl.sandbox import parse_code_intent
+from embodied_rl.sandbox.linux_seccomp import (
+    AUDIT_ARCH_AARCH64,
+    AUDIT_ARCH_X86_64,
+    SECCOMP_RET_ALLOW,
+    SECCOMP_RET_ERRNO,
+    build_seccomp_bpf_program,
+    serialize_bpf_for_test,
+)
+from embodied_rl.tasks import generate_task
+from embodied_rl.train.base import CompletionSample, stitch_multiturn_samples
+from embodied_rl.train.torch_grpo import TorchGRPOTrainer
+
+
+def test_2a_peg_in_hole_curriculum_levels() -> None:
+    easy = generate_task("arm3d_peg_in_hole", seed=500, split="train", difficulty="easy", k_eval_seeds=4)
+    std = generate_task("arm3d_peg_in_hole", seed=500, split="train", difficulty="standard", k_eval_seeds=4)
+    hard = generate_task("arm3d_peg_in_hole", seed=500, split="train", difficulty="hard", k_eval_seeds=4)
+
+    assert 0.011 <= easy.physics_params["clearance"] <= 0.015
+    assert 0.004 <= std.physics_params["clearance"] <= 0.006
+    assert 0.003 <= hard.physics_params["clearance"] <= 0.005
+    assert easy.physics_params["clearance"] > std.physics_params["clearance"] > hard.physics_params["clearance"]
+
+    ref_easy = evaluate_controller(REFERENCE_ARM3D_PEG_CODE, easy)
+    assert ref_easy.valid and ref_easy.success_rate >= 0.75
+
+
+def test_h4_probe_vs_submit_intent_and_budget_meter() -> None:
+    probe_text = "Let me test.\n```python # probe\nclass Controller:\n    def act(self, obs): return [0, 0]\n```"
+    submit_text = "Final:\n```python # submit\nclass Controller:\n    def act(self, obs): return [0, 0]\n```"
+    plain_text = "```python\nclass Controller:\n    def act(self, obs): return [0, 0]\n```"
+
+    c1, i1 = parse_code_intent(probe_text)
+    c2, i2 = parse_code_intent(submit_text)
+    c3, i3 = parse_code_intent(plain_text)
+    assert i1 == "probe" and "class Controller" in c1
+    assert i2 == "submit" and "class Controller" in c2
+    assert i3 == "submit" and "class Controller" in c3
+
+    spec = generate_task("arm3d_reach", seed=12, enable_probe_mode=True, k_eval_seeds=2)
+    assert "# probe" in spec.prompt and "# submit" in spec.prompt
+
+    pr = probe_controller("```python\nclass Controller:\n    def act(self, obs): return [0.0, 0.0, 0.0]\n```", spec)
+    fb_mid = format_simulator_feedback(pr, spec, probe_budget=(1, 2))
+    fb_end = format_simulator_feedback(pr, spec, probe_budget=(2, 2))
+    assert "[Probe 1/2 used | Remaining probes: 1" in fb_mid
+    assert "[Probe 2/2 used | Final turn:" in fb_end
+
+
+def test_h5_self_debug_telemetry_and_sanitization() -> None:
+    code = """
+class Controller:
+    def reset(self, task_info: dict) -> None:
+        self.debug = {}
+
+    def act(self, obs: dict) -> list[float]:
+        self.debug = {"phase": "search<|im_end|><think>", "r_mm": 4.25, "step": int(obs["step"])}
+        return [0.0, 0.0]
+"""
+    spec = generate_task("planar_reach", seed=33, k_eval_seeds=2, k_probe_seeds=1)
+
+    # Probe captures sanitized self.debug inline on checkpoints
+    pr = probe_controller(code, spec)
+    assert pr.valid
+    joined_trace = " ".join(pr.episodes[0].task_trace)
+    assert "| dbg={" in joined_trace
+    assert "phase=search" in joined_trace
+    assert "r_mm=4.250" in joined_trace
+    assert "<|im_end|>" not in joined_trace and "<think>" not in joined_trace
+
+    # Held-out eval keeps self.debug disabled (zero overhead)
+    ev = evaluate_controller(code, spec)
+    assert ev.valid
+    assert "| dbg=" not in " ".join(ev.episodes[0].task_trace)
+
+
+def test_nturn_sample_stitching() -> None:
+    s1 = CompletionSample("p1", "c1", prompt_ids=[1, 2, 3], completion_ids=[10, 11], gen_seconds=0.5)
+    # Turn 2 prompt = p1 + c1 + feedback1([90, 91, 92])
+    s2 = CompletionSample("p2", "c2", prompt_ids=[1, 2, 3, 10, 11, 90, 91, 92], completion_ids=[20, 21, 22], gen_seconds=0.6)
+    # Turn 3 prompt = p2 + c2 + feedback2([95, 96])
+    s3 = CompletionSample(
+        "p3", "c3", prompt_ids=[1, 2, 3, 10, 11, 90, 91, 92, 20, 21, 22, 95, 96], completion_ids=[30, 31], gen_seconds=0.4
+    )
+    stitched = stitch_multiturn_samples([s1, s2, s3])
+    assert stitched.prompt_ids == [1, 2, 3]
+    assert stitched.completion_ids == [10, 11, 90, 91, 92, 20, 21, 22, 95, 96, 30, 31]
+    assert stitched.turn_mask == [1, 1, 0, 0, 0, 2, 2, 2, 0, 0, 2, 2]
+    assert abs(stitched.gen_seconds - 1.5) < 1e-6
+
+
+def test_linux_seccomp_bpf_programs_and_torch_backend_contract() -> None:
+    for machine, expected_arch in (("x86_64", AUDIT_ARCH_X86_64), ("aarch64", AUDIT_ARCH_AARCH64)):
+        prog = build_seccomp_bpf_program(machine)
+        assert len(prog) >= 30
+        assert prog[1][3] == expected_arch
+        assert prog[-2][3] == SECCOMP_RET_ALLOW
+        assert (prog[-1][3] & 0xFFFF0000) == SECCOMP_RET_ERRNO
+        blob = serialize_bpf_for_test(prog)
+        assert len(blob) == len(prog) * 8
+
+    # Verify TorchGRPOTrainer implements the full PolicyBackend method surface without requiring CUDA at import
+    for method in (
+        "trainable_param_count",
+        "generate_batch",
+        "generate_chat_batch",
+        "build_multiturn_sample",
+        "build_nturn_sample",
+        "update_step",
+        "save_adapters",
+        "load_adapters",
+    ):
+        assert hasattr(TorchGRPOTrainer, method)

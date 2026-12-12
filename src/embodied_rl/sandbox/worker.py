@@ -240,6 +240,32 @@ class _BoundedPrintBuffer:
 _HOST_PATH_RE = re.compile(r"\s*\(/[^)]+\)")
 
 
+def _format_debug_dict(dbg: object) -> str | None:
+    """Sanitize optional controller `self.debug` dict (<=6 keys, <=80 chars total)."""
+    if not isinstance(dbg, dict) or not dbg:
+        return None
+    parts: list[str] = []
+    for idx, (k, v) in enumerate(dbg.items()):
+        if idx >= 6:
+            break
+        ks = _BoundedPrintBuffer._sanitize(str(k))[:12]
+        if not ks:
+            continue
+        if isinstance(v, bool):
+            vs = "1" if v else "0"
+        elif isinstance(v, int):
+            vs = str(v)
+        elif isinstance(v, float):
+            vs = f"{v:.3f}"
+        else:
+            vs = _BoundedPrintBuffer._sanitize(str(v))[:16]
+        parts.append(f"{ks}={vs}")
+    if not parts:
+        return None
+    out = "{" + ", ".join(parts) + "}"
+    return out[:80]
+
+
 def _format_controller_error(exc: Exception, source_lines: list[str], step_idx: int | None) -> str:
     """Format a concise runtime error strictly referencing <controller> frames (zero host paths)."""
     tb_frames = traceback.extract_tb(exc.__traceback__)
@@ -268,9 +294,28 @@ def _format_controller_error(exc: Exception, source_lines: list[str], step_idx: 
 
 def main() -> None:
     # Pre-import numpy before tightening limits if needed (stays read-only inside sandbox)
+    import os as _os
+
     import numpy as _np
 
     _apply_resource_limits(cpu_seconds=4, memory_mb=512)
+    if sys.platform.startswith("linux") and _os.environ.get("EMBODIED_RL_LINUX_SECCOMP") == "1":
+        # Pre-import all allowed stdlib/numpy modules into sys.modules before locking openat()
+        import importlib as _imp
+        import importlib.util as _ilu
+
+        for _mod_name in sorted(ALLOWED_IMPORT_ROOTS):
+            try:
+                _imp.import_module(_mod_name)
+            except Exception:
+                pass
+        _sec_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "linux_seccomp.py")
+        if _os.path.exists(_sec_path):
+            _spec = _ilu.spec_from_file_location("_linux_seccomp", _sec_path)
+            if _spec and _spec.loader:
+                _mod = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)
+                _mod.install_linux_seccomp_filter()
 
     controller = None
     source_lines: list[str] = []
@@ -338,7 +383,12 @@ def main() -> None:
                     )
                     return
                 action_floats = [float(x) for x in action]
-                _send({"ok": True, "action": action_floats})
+                payload: dict = {"ok": True, "action": action_floats}
+                if capture_prints:
+                    dbg_str = _format_debug_dict(getattr(controller, "debug", None))
+                    if dbg_str is not None:
+                        payload["debug"] = dbg_str
+                _send(payload)
 
             elif cmd == "get_prints":
                 _send({"ok": True, "prints": print_buf.snapshot() if capture_prints else []})

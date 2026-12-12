@@ -86,34 +86,57 @@ def _format_task_checkpoint(
     info: dict,
     clipped_act: np.ndarray | None,
     contact_steps: int,
+    debug_str: str | None = None,
 ) -> str:
     d = float(info.get("distance", 0.0))
     v = float(info.get("speed", 0.0))
     if family == "planar_push":
         pp = float(info.get("pusher_puck_dist", 0.0))
-        return f"s={step}: d_puck={d:.2f} d_push={pp:.2f} con={contact_steps}"
-    if family == "two_link_arm":
+        base = f"s={step}: d_puck={d:.2f} d_push={pp:.2f} con={contact_steps}"
+    elif family == "two_link_arm":
         q = obs.get("q", [0.0, 0.0])
         if clipped_act is not None and len(clipped_act) >= 2:
-            return f"s={step}: d={d:.2f} q=[{q[0]:.2f},{q[1]:.2f}] u=[{clipped_act[0]:.2f},{clipped_act[1]:.2f}]"
-        return f"s={step}: d={d:.2f} q=[{q[0]:.2f},{q[1]:.2f}]"
-    if family == "arm3d_peg_in_hole":
+            base = f"s={step}: d={d:.2f} q=[{q[0]:.2f},{q[1]:.2f}] u=[{clipped_act[0]:.2f},{clipped_act[1]:.2f}]"
+        else:
+            base = f"s={step}: d={d:.2f} q=[{q[0]:.2f},{q[1]:.2f}]"
+    elif family == "arm3d_peg_in_hole":
         ez = float(info.get("ee_z", obs.get("ee_pos", [0.0, 0.0, 0.0])[2]))
         fz = float(info.get("ee_force_z", obs.get("ee_force", [0.0, 0.0, 0.0])[2]))
         xy = float(info.get("xy_err", d))
-        return f"s={step}: z={ez:.3f} Fz={fz:+.1f}N xy={xy:.3f}"
-    if family == "arm3d_reach":
-        return f"s={step}: d={d:.3f} v={v:.2f}"
-    return f"s={step}: d={d:.2f} v={v:.2f}"
+        base = f"s={step}: z={ez:.3f} Fz={fz:+.1f}N xy={xy:.3f}"
+    elif family == "arm3d_reach":
+        base = f"s={step}: d={d:.3f} v={v:.2f}"
+    else:
+        base = f"s={step}: d={d:.2f} v={v:.2f}"
+    return f"{base} | dbg={debug_str}" if debug_str else base
 
 
-def format_simulator_feedback(summary: EvaluationSummary, spec: TaskSpec) -> str:
+def format_simulator_feedback(
+    summary: EvaluationSummary,
+    spec: TaskSpec,
+    *,
+    probe_budget: tuple[int, int] | None = None,
+) -> str:
     """Format concise, factual execution feedback for Multi-Turn RL (FreeHand + ACI style).
 
     Reports only observed sandbox/physics outcomes (line-numbered error, per-seed outcomes,
-    actuator saturation, limit hits, task-aware checkpoints, and bounded print() logs)
-    without prescribing a hardcoded control law.
+    actuator saturation, limit hits, task-aware checkpoints, optional self.debug, and
+    bounded print() logs) without prescribing a hardcoded control law.
     """
+    budget_line = ""
+    if probe_budget is not None:
+        used, max_p = probe_budget
+        rem = max(0, max_p - used)
+        if rem > 0:
+            budget_line = (
+                f"\n[Probe {used}/{max_p} used | Remaining probes: {rem} | "
+                "Test again with ```python # probe or finalize with ```python # submit]"
+            )
+        else:
+            budget_line = (
+                f"\n[Probe {used}/{max_p} used | Final turn: submit your final Controller in a ```python``` block]"
+            )
+
     if not summary.valid:
         logs_block = ""
         if summary.debug_logs:
@@ -123,11 +146,13 @@ def format_simulator_feedback(summary: EvaluationSummary, spec: TaskSpec) -> str
             f"Execution failed ({summary.error_type or 'error'}): {summary.error_message or 'unknown error'}.\n"
             f"{logs_block}"
             "Fix the error and return a complete, working `Controller` class in a ```python``` block."
+            f"{budget_line}"
         )
 
     if summary.success_rate >= 1.0:
         return (
             f"Success! All {len(summary.episodes)} probe seeds solved (mean_reward={summary.mean_reward:.3f})."
+            f"{budget_line}"
         )
 
     n = max(len(summary.episodes), 1)
@@ -190,6 +215,7 @@ def format_simulator_feedback(summary: EvaluationSummary, spec: TaskSpec) -> str
         f"{logs_line}"
         "Analyze the physical failure mode from these measurements and return an improved "
         "`Controller` class in a ```python``` block."
+        f"{budget_line}"
     )
 
 
@@ -335,7 +361,13 @@ def evaluate_controller(
                         trace.append((env.step_count, round(cur_d, 4), round(cur_v, 4)))
                         task_trace.append(
                             _format_task_checkpoint(
-                                spec.family, env.step_count, obs, last_info, act_arr, contact_steps
+                                spec.family,
+                                env.step_count,
+                                obs,
+                                last_info,
+                                act_arr,
+                                contact_steps,
+                                debug_str=client.last_debug if capture_prints else None,
                             )
                         )
 

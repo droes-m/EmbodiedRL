@@ -12,12 +12,13 @@ Always run with `--dry-run` (1 step) first to verify RAM and throughput before m
 from __future__ import annotations
 
 import argparse
+import collections
 import json
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-import mlx.core as mx
 import yaml
 
 from embodied_rl.eval.evaluator import (
@@ -26,17 +27,35 @@ from embodied_rl.eval.evaluator import (
     format_simulator_feedback,
     probe_controller,
 )
-from embodied_rl.sandbox import extract_code
+from embodied_rl.sandbox import extract_code, parse_code_intent
 from embodied_rl.tasks import generate_task
 from embodied_rl.tracking import record_and_render_gif
-from embodied_rl.train import CompletionSample, GRPOConfig, MLXGRPOTrainer
+from embodied_rl.train import CompletionSample, GRPOConfig, PolicyBackend, create_trainer
 
 
 SYSTEM_PROMPT = "You are an expert robotics control engineer. Return clean, working Python code."
 
 
+def _get_peak_mem_gb(backend: str) -> float:
+    if backend == "mlx":
+        try:
+            import mlx.core as mx
+
+            return round(mx.get_peak_memory() / (1024**3), 3)
+        except Exception:
+            return 0.0
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return round(float(torch.cuda.max_memory_allocated()) / (1024**3), 3)
+    except Exception:
+        pass
+    return 0.0
+
+
 def rollout_tasks(
-    trainer: MLXGRPOTrainer,
+    trainer: PolicyBackend,
     specs: list,
     *,
     turns: int,
@@ -45,7 +64,14 @@ def rollout_tasks(
     temperature: float,
     trace_points: int = 4,
 ) -> list[dict]:
-    """Run 1-turn or 2-turn batched rollouts with simulator feedback across a list of TaskSpecs."""
+    """Run 1..N-turn batched rollouts with RHO-REaaS probe/eval isolation & FreeHand budget meter.
+
+    - turns == 1: single-turn direct evaluation on held-out eval_seeds.
+    - turns == 2: Turn-1 eval + disjoint probe_seeds feedback if probe fails -> Turn-2 repair.
+    - turns >= 3: Agentic `# probe` vs `# submit` loop (up to `turns - 1` probes) with
+      FreeHand budget meter; submitting early (`# submit`) locks in immediately, while
+      `# probe` (or an unsolved probe) feeds back telemetry + `print()` + `self.debug`.
+    """
     t1_samples = trainer.generate_batch(
         [s.prompt for s in specs],
         max_tokens=max_tokens,
@@ -59,15 +85,25 @@ def rollout_tasks(
     ]
 
     records: list[dict] = []
-    need_t2_indices: list[int] = []
-    t2_convs: list[list[dict[str, str]]] = []
+    convs: list[list[dict[str, str]]] = []
+    active_indices: list[int] = []
+    max_probes = max(1, turns - 1)
 
     for idx, (spec, s1, ev1) in enumerate(zip(specs, t1_samples, t1_evals, strict=True)):
+        _, intent = parse_code_intent(s1.completion_text)
+        convs.append(
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": spec.prompt},
+                {"role": "assistant", "content": s1.completion_text},
+            ]
+        )
         records.append(
             {
                 "spec": spec,
                 "turn1_sample": s1,
                 "turn1_eval": ev1,
+                "turn_samples": [s1],
                 "turn2_sample": None,
                 "turn2_eval": None,
                 "final_sample": s1,
@@ -75,11 +111,12 @@ def rollout_tasks(
                 "best_code_text": s1.completion_text,
                 "feedback": None,
                 "repaired": False,
+                "probes_used": 0,
             }
         )
         if turns >= 2:
-            # RHO-REaaS isolation: both the Turn-2 trigger AND feedback come strictly from
-            # disjoint probe_seeds (with bounded print() capture), never leaking eval_seeds.
+            # In turns >= 3 agentic mode, explicit `# submit` with valid code can finalize in 1 turn
+            # if it already passes probe_seeds; otherwise run probe feedback.
             if ev1.valid or ev1.error_type in ("runtime_error", "invalid_action", "timeout", "memory_limit"):
                 probe1 = probe_controller(
                     s1.completion_text,
@@ -90,49 +127,79 @@ def rollout_tasks(
             else:
                 probe1 = ev1
             records[idx]["probe1_eval"] = probe1
-            if probe1.success_rate < 1.0:
-                fb = format_simulator_feedback(probe1, spec)
+            should_continue = (intent == "probe") or (probe1.success_rate < 1.0)
+            if turns >= 3 and intent == "submit" and probe1.success_rate >= 1.0:
+                should_continue = False
+            if should_continue:
+                records[idx]["probes_used"] = 1
+                budget = (1, max_probes) if turns >= 3 else None
+                fb = format_simulator_feedback(probe1, spec, probe_budget=budget)
                 records[idx]["feedback"] = fb
-                need_t2_indices.append(idx)
-                t2_convs.append(
-                    [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": spec.prompt},
-                        {"role": "assistant", "content": s1.completion_text},
-                        {"role": "user", "content": fb},
-                    ]
-                )
+                convs[idx].append({"role": "user", "content": fb})
+                active_indices.append(idx)
 
-    if t2_convs:
-        t2_samples = trainer.generate_chat_batch(
-            t2_convs,
+    # Turns 2 .. T
+    for turn_num in range(2, turns + 1):
+        if not active_indices:
+            break
+        batch_convs = [convs[i] for i in active_indices]
+        batch_samples = trainer.generate_chat_batch(
+            batch_convs,
             max_tokens=max_tokens,
             temperature=temperature,
         )
-        for idx, s2 in zip(need_t2_indices, t2_samples, strict=True):
+        next_active: list[int] = []
+        is_last_turn = turn_num == turns
+
+        for idx, s_cur in zip(active_indices, batch_samples, strict=True):
             rec = records[idx]
             spec = rec["spec"]
-            ev1 = rec["turn1_eval"]
-            ev2 = evaluate_controller(
-                s2.completion_text, spec, reward_mode=reward_mode, trace_points=trace_points
-            )
-            combined: CompletionSample = trainer.build_multiturn_sample(rec["turn1_sample"], s2)
+            rec["turn_samples"].append(s_cur)
+            convs[idx].append({"role": "assistant", "content": s_cur.completion_text})
+            _, intent = parse_code_intent(s_cur.completion_text)
 
-            rec["turn2_sample"] = s2
-            rec["turn2_eval"] = ev2
-            rec["final_sample"] = combined
-            # Evaluate trajectory outcome on Turn 2 (or keep Turn 1 code for GIF if Turn 1 beat Turn 2)
-            rec["final_eval"] = ev2
-            rec["best_code_text"] = (
-                s2.completion_text if ev2.mean_reward >= ev1.mean_reward else rec["turn1_sample"].completion_text
+            if not is_last_turn:
+                # Intermediate turn in turns >= 3: run probe_seeds only
+                probe_cur = probe_controller(
+                    s_cur.completion_text,
+                    spec,
+                    reward_mode=reward_mode,
+                    trace_points=trace_points,
+                )
+                if intent == "probe" or probe_cur.success_rate < 1.0:
+                    rec["probes_used"] += 1
+                    fb = format_simulator_feedback(
+                        probe_cur,
+                        spec,
+                        probe_budget=(rec["probes_used"], max_probes),
+                    )
+                    rec["feedback"] = fb
+                    convs[idx].append({"role": "user", "content": fb})
+                    next_active.append(idx)
+                    continue
+
+            # Finalize this trajectory on held-out eval_seeds (fresh isolated sandbox)
+            ev1 = rec["turn1_eval"]
+            ev_last = evaluate_controller(
+                s_cur.completion_text, spec, reward_mode=reward_mode, trace_points=trace_points
             )
-            rec["repaired"] = ev2.mean_reward > (ev1.mean_reward + 1e-4)
+            combined: CompletionSample = trainer.build_nturn_sample(rec["turn_samples"])
+            rec["turn2_sample"] = s_cur
+            rec["turn2_eval"] = ev_last
+            rec["final_sample"] = combined
+            rec["final_eval"] = ev_last
+            rec["best_code_text"] = (
+                s_cur.completion_text if ev_last.mean_reward >= ev1.mean_reward else rec["turn1_sample"].completion_text
+            )
+            rec["repaired"] = ev_last.mean_reward > (ev1.mean_reward + 1e-4)
+
+        active_indices = next_active
 
     return records
 
 
 def run_validation(
-    trainer: MLXGRPOTrainer,
+    trainer: PolicyBackend,
     val_tasks: list,
     *,
     step: int,
@@ -213,9 +280,13 @@ def run_validation(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="EmbodiedRL Gate 3+ MLX QLoRA Dr. GRPO trainer.")
+    parser = argparse.ArgumentParser(description="EmbodiedRL Gate 3+ MLX / CUDA PyTorch Dr. GRPO trainer.")
     parser.add_argument("--name", default="gate3_reach")
     parser.add_argument("--model", default="mlx-community/Qwen3-1.7B-4bit")
+    parser.add_argument("--backend", choices=["auto", "mlx", "torch"], default="auto")
+    parser.add_argument("--use-vllm", action="store_true", help="CUDA only: enable colocated vLLM rollout engine.")
+    parser.add_argument("--load-in-4bit", action="store_true", help="CUDA only: 4-bit QLoRA (default is BF16 LoRA).")
+    parser.add_argument("--runs-root", type=Path, default=Path("runs"), help="Root directory for run logs & checkpoints.")
     parser.add_argument(
         "--family",
         choices=["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"],
@@ -229,7 +300,18 @@ def main() -> None:
         default=["planar_reach"],
         help="One or more task families for single-task or multi-task RL.",
     )
-    parser.add_argument("--turns", type=int, choices=[1, 2], default=1, help="1=single-turn, 2=multi-turn w/ sim feedback.")
+    parser.add_argument(
+        "--turns",
+        type=int,
+        choices=[1, 2, 3, 4],
+        default=1,
+        help="1=single-turn, 2=multi-turn w/ probe feedback, 3-4=agentic # probe / # submit loop.",
+    )
+    parser.add_argument(
+        "--curriculum",
+        action="store_true",
+        help="Auto-curriculum for arm3d_peg_in_hole (starts easy 11-15mm clearance -> promotes to standard 4-6mm).",
+    )
     parser.add_argument("--trace-points", type=int, default=4, help="Number of trajectory checkpoints in simulator feedback (0 disables).")
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--group-size", type=int, default=4)
@@ -241,6 +323,7 @@ def main() -> None:
     parser.add_argument("--enable-thinking", action="store_true", help="Enable model <think> scratchpad.")
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--kl-beta", type=float, default=0.02)
+    parser.add_argument("--grad-clip", type=float, default=0.5, help="Max global gradient norm clip.")
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--lora-layers", type=int, default=16)
     parser.add_argument("--advantage-mode", choices=["dr_grpo", "rloo"], default="dr_grpo")
@@ -248,51 +331,69 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=10)
     parser.add_argument("--val-tasks", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--resume-from", type=Path, default=None, help="Path to LoRA .safetensors checkpoint.")
+    parser.add_argument("--resume-from", type=Path, default=None, help="Path to LoRA .safetensors or PEFT adapter dir.")
     parser.add_argument("--dry-run", action="store_true", help="Run 1 step + 1 eval to check RAM & speed.")
     args = parser.parse_args()
 
+    resolved_backend = ("mlx" if sys.platform == "darwin" else "torch") if args.backend == "auto" else args.backend
     families = [args.family] if args.family is not None else args.families
     total_steps = 1 if args.dry_run else args.steps
     n_val = 2 if args.dry_run else args.val_tasks
     tag = f"{args.name}_dryrun" if args.dry_run else args.name
-    run_dir = Path("runs") / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{tag}"
+    run_dir = args.runs_root / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{tag}"
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "checkpoints").mkdir(exist_ok=True)
     (run_dir / "eval_media").mkdir(exist_ok=True)
 
     with (run_dir / "config.yaml").open("w") as f:
         cfg_dump = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+        cfg_dump["resolved_backend"] = resolved_backend
         yaml.safe_dump(cfg_dump, f, sort_keys=True)
 
-    mx.reset_peak_memory()
+    if resolved_backend == "mlx":
+        import mlx.core as mx
+
+        mx.reset_peak_memory()
     cfg = GRPOConfig(
         model_id=args.model,
+        backend=resolved_backend,
         lora_rank=args.lora_rank,
         lora_alpha=float(args.lora_rank * 2),
         lora_num_layers=args.lora_layers,
         learning_rate=args.lr,
         kl_beta=args.kl_beta,
+        max_grad_norm=args.grad_clip,
         advantage_mode=args.advantage_mode,
         group_size=args.group_size,
         max_completion_tokens=args.max_tokens,
         grad_checkpoint=not args.no_grad_checkpoint,
         logit_chunk_size=args.logit_chunk_size,
         enable_thinking=args.enable_thinking,
+        use_vllm=args.use_vllm,
+        load_in_4bit=args.load_in_4bit,
     )
-    trainer = MLXGRPOTrainer(cfg)
+    trainer = create_trainer(cfg)
     if args.resume_from is not None:
         trainer.load_adapters(args.resume_from)
         print(f"Resumed LoRA adapters from: {args.resume_from}", flush=True)
     print(
-        f"Run dir: {run_dir} | turns={args.turns} | families={families}\n"
+        f"Run dir: {run_dir} | backend={resolved_backend} | turns={args.turns} | "
+        f"curriculum={args.curriculum} | families={families}\n"
         f"Model: {args.model} (loaded in {trainer.load_seconds:.2f}s, "
         f"{trainer.trainable_param_count():,} LoRA params)",
         flush=True,
     )
 
+    enable_probe_mode = args.turns >= 3
     val_tasks = [
-        generate_task(families[i % len(families)], seed=50000 + i, split="val", k_eval_seeds=3)
+        generate_task(
+            families[i % len(families)],
+            seed=50000 + i,
+            split="val",
+            k_eval_seeds=3,
+            difficulty="standard",
+            enable_probe_mode=enable_probe_mode,
+        )
         for i in range(n_val)
     ]
 
@@ -328,17 +429,28 @@ def main() -> None:
             json.dumps(
                 {
                     "step": 0,
-                    "peak_metal_gb": round(mx.get_peak_memory() / (1024**3), 3),
+                    "peak_metal_gb": _get_peak_mem_gb(resolved_backend),
                     **val0,
                 }
             )
             + "\n"
         )
 
+    peg_difficulty = "easy" if args.curriculum else "standard"
+    peg_recent_succ: collections.deque[float] = collections.deque(maxlen=3)
+
     for step in range(1, total_steps + 1):
         t_step = time.perf_counter()
         cur_family = families[(step - 1) % len(families)]
-        spec = generate_task(cur_family, seed=args.seed + step * 17, split="train", k_eval_seeds=3)
+        cur_diff = peg_difficulty if cur_family == "arm3d_peg_in_hole" else "standard"
+        spec = generate_task(
+            cur_family,
+            seed=args.seed + step * 17,
+            split="train",
+            k_eval_seeds=3,
+            difficulty=cur_diff,
+            enable_probe_mode=enable_probe_mode,
+        )
 
         records = rollout_tasks(
             trainer,
@@ -413,8 +525,10 @@ def main() -> None:
                         {
                             "step": step,
                             "task_id": spec.task_id,
+                            "difficulty": cur_diff,
                             "sample_idx": idx,
-                            "turns_used": 2 if rec["turn2_sample"] is not None else 1,
+                            "turns_used": len(rec["turn_samples"]),
+                            "probes_used": rec.get("probes_used", 0),
                             "t1_valid": ev1.valid,
                             "t1_reward": ev1.mean_reward,
                             "t1_penalized_reward": r1_pen,
@@ -491,6 +605,17 @@ def main() -> None:
             "peak_metal_gb": round(step_metrics.peak_metal_gb, 3),
             "active_metal_gb": round(step_metrics.active_metal_gb, 3),
         }
+
+        if args.curriculum and cur_family == "arm3d_peg_in_hole" and peg_difficulty == "easy":
+            peg_recent_succ.append(row["success_rate"])
+            rolling_succ = sum(peg_recent_succ) / len(peg_recent_succ)
+            if (len(peg_recent_succ) >= 2 and rolling_succ >= 0.25) or step >= max(4, int(0.45 * total_steps)):
+                peg_difficulty = "standard"
+                print(
+                    f"  [Curriculum] Promoted arm3d_peg_in_hole: easy -> standard "
+                    f"(step={step}, rolling_succ={100*rolling_succ:.0f}%)",
+                    flush=True,
+                )
 
         if step % args.eval_every == 0 or step == total_steps:
             val_metrics = run_validation(

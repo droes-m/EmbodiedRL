@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from embodied_rl.tasks.spec import TaskFamily, TaskSpec, TaskSplit
+from embodied_rl.tasks.spec import TaskDifficulty, TaskFamily, TaskSpec, TaskSplit
 
 
 PLANAR_REACH_OBS_SCHEMA = {
@@ -65,6 +65,7 @@ def _build_prompt(
     max_steps: int,
     hold_steps: int,
     success_threshold: float,
+    enable_probe_mode: bool = False,
 ) -> str:
     schema_lines = "\n".join(f"  - `{k}`: {v}" for k, v in obs_schema.items())
     if family == "planar_reach":
@@ -154,6 +155,14 @@ def _build_prompt(
             "`dt`, `max_steps`, `hold_steps`, `action_dim`, `family`"
         )
 
+    probe_line = ""
+    if enable_probe_mode:
+        probe_line = (
+            "- Interactive sandbox mode: tag a draft block as ```python # probe to test on probe seeds "
+            "(returning physics telemetry + `print()` + optional `self.debug = {...}` dict) before finalizing "
+            "with ```python # submit (or an untagged ```python``` block).\n"
+        )
+
     dim_label = "3D" if family.startswith("arm3d_") else "2D"
     return (
         f"Write a closed-loop Python robot controller for a {dim_label} MuJoCo physics task.\n\n"
@@ -165,7 +174,8 @@ def _build_prompt(
         f"- Action: {action_desc}\n"
         f"- Your controller will be evaluated across multiple randomized initial positions and unseen physical parameters.\n"
         f"- Allowed imports: pure-Python math/data stdlib (`math`, `random`, `collections`, etc.) and `numpy`.\n"
-        f"- Optional debugging: `print()` inside `reset()`/`act()` is captured (bounded lines) during sandbox testing.\n\n"
+        f"- Optional debugging: `print()` inside `reset()`/`act()` and `self.debug = {{...}}` (<=6 keys) are captured during sandbox testing.\n"
+        f"{probe_line}\n"
         f"## `task_info` passed to `reset(task_info)`\n"
         f"  - {task_info_keys}\n\n"
         f"## Observation Dictionary (`obs`)\n{schema_lines}\n\n"
@@ -188,6 +198,8 @@ def generate_task(
     split: TaskSplit = "train",
     k_eval_seeds: int = 3,
     k_probe_seeds: int = 2,
+    difficulty: TaskDifficulty = "standard",
+    enable_probe_mode: bool = False,
 ) -> TaskSpec:
     """Deterministically generate a parametric TaskSpec for a given family and seed."""
     rng = np.random.default_rng(seed)
@@ -288,10 +300,14 @@ def generate_task(
         obs_schema = ARM3D_REACH_OBS_SCHEMA
         action_dim = 3
     elif family == "arm3d_peg_in_hole":
-        if split == "test_ood":
+        if split == "test_ood" or difficulty == "hard":
             clearance = float(rng.uniform(0.003, 0.005))
             hole_noise_xy = float(rng.uniform(0.014, 0.021))
             socket_friction = float(rng.uniform(0.15, 0.55))
+        elif difficulty == "easy":
+            clearance = float(rng.uniform(0.011, 0.015))
+            hole_noise_xy = float(rng.uniform(0.008, 0.013))
+            socket_friction = float(rng.uniform(0.15, 0.25))
         else:
             clearance = float(rng.uniform(0.004, 0.006))
             hole_noise_xy = float(rng.uniform(0.012, 0.017))
@@ -325,6 +341,7 @@ def generate_task(
         max_steps=max_steps,
         hold_steps=hold_steps,
         success_threshold=success_threshold,
+        enable_probe_mode=enable_probe_mode,
     )
     return TaskSpec(
         task_id=f"{family}_{split}_s{seed}",

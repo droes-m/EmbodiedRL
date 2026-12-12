@@ -176,3 +176,28 @@ Single-turn zero-shot (`max_tokens=1536`, `2 val tasks × (1 greedy + 4 sampled)
 1. **`Qwen3-4B-4bit` already passes Gate 2 on 3D `arm3d_reach` zero-shot** (`pass@4 = 50%`, `max_r = +1.879`, `var_prompts = 100%`, `std = 0.733`) — strong immediate GRPO learning signal!
 2. **Root cause of ~40% of zero-shot crashes (12/36):** Mentioning `dataclasses` in the prompt without stating `Controller()` takes no `__init__` args caused both 1.7B and 4B to decorate `Controller` with `@dataclass` and require constructor args (`TypeError: Controller.__init__() missing N required positional arguments`) or use mutable `np.ndarray` defaults. Fixed immediately in `generator.py` Required Interface.
 3. **H1 line-numbered tracebacks immediately paid off:** Every `Qwen3-4B-4bit` error on `arm3d_peg_in_hole` was a trivial 1-line runtime bug (`KeyError: 'force_threshold'`, `np.hypot(dx, dy, dz)` 3-arg TypeError, missing attr) pinpointed to exact line & source snippet — ideal fuel for 2-turn MT-GRPO (`--turns 2`).
+
+---
+
+## 8. Tier 2 3D Multi-Task MT-GRPO Run (`runs/20261212_175419_tier2_3d_4b_t2_20s`)
+
+First full 20-step 2-turn MT-GRPO run on `mlx-community/Qwen3-4B-4bit` (`arm3d_reach` + `arm3d_peg_in_hole`, `G=4`, `max_tokens=2048`, `free_tokens=800`, `eval_every=5`, `val_tasks=4`, Stage 1 Agent Harness H1–H3 with strict `probe_seeds` vs. `eval_seeds` isolation):
+
+- **Compute & Stability:** Duration **1h16m20s** (0 Colab CUs), **10.61 GB peak Metal RAM** (flat across all 20 steps, zero leaks), `skip=0`, 8 isometric **3D MuJoCo GIFs** rendered to dashboard (`eval_media/`).
+- **Held-Out Validation Progression (`val_tasks=4`: 2× `arm3d_reach`, 2× `arm3d_peg_in_hole`):**
+
+| Step | `val_r` | `val_succ` | `val_valid` | `val_t1_r` | `val_repair` | Notable 3D Eval Rollout |
+|---|---|---|---|---|---|---|
+| 0 (Base) | -0.493 | 0% | 50% | -0.493 | 0% | `arm3d_reach`: `+0.013` |
+| 5 | -0.500 | 0% | 50% | -0.500 | 0% | `arm3d_reach`: `+0.000` |
+| **10 (Best)** | **+0.920** | **50%** | **100%** | **+0.420** | **50%** | **`arm3d_reach`: `+1.815` (SOLVED!)** |
+| 15 | +0.208 | 0% | 100% | +0.208 | 25% | `arm3d_peg_in_hole`: **`+0.403`** |
+| 20 | +0.315 | 0% | 100% | +0.244 | 50% | `arm3d_peg_in_hole`: **`+0.405`** |
+
+- **Training Progression (Steps 1–10 vs. Steps 11–20):**
+  - `arm3d_reach`: `valid 50% → 85%` (`t1_valid 45% → 80%`), `raw_r -0.077 → +0.333`, `succ 20.0% → 21.7%` (peak step 17: `r=+0.707`, `100% valid`).
+  - `arm3d_peg_in_hole`: `valid 50% → 65%`, `Turn-2 repair 15% → 30%`, `raw_r -0.397 → -0.191`, `max_r +0.392 → +0.421`.
+- **Honest Failure Autopsy on `arm3d_peg_in_hole` (`0%` solve, `max_r = +0.421`):**
+  1. **Rim local optimum (shaped reward plateau):** Moving straight to `hole_pos_est` (`z=0.065`) gives `+0.40`, while exploratory lateral spiral motion doesn't increase reward until the peg drops into the 4–6 mm hole. With 0% zero-shot solves (`G=4`), online RL never saw a `+1.8` insertion trajectory to reinforce.
+  2. **Diagnosis vs. implementation gap:** In Turn 2, `Qwen3-4B` accurately read our H2 telemetry (`peak_F=49.1N`, `z=0.065`, `oscillations=119`) and *explained in prose* that it needed tactile rim-contact search, but still wrote placeholder code driving straight to `hole_pos_est` without actually offsetting XY on `ee_force[2] > thresh`.
+  3. **Multi-task KL spike at Step 10 (`KL=0.498, gn=0.369`):** A noisy gradient step on `arm3d_peg_in_hole` momentarily perturbed `arm3d_reach` validation (`+0.920 → +0.208 → +0.315`). Next improvements: gradient clipping / `kl_beta` tuning + either **curriculum / warm-start SFT (5–10 tactile search examples)** or **larger `G=8` / Colab Pro L4** for `arm3d_peg_in_hole` exploration.
