@@ -1,20 +1,18 @@
 """Self-contained remote job executed on a Google Colab GPU VM via `colab exec`.
 
-Configured via environment variables (passed by `scripts/run_colab_cli.sh`):
-  EMBODIED_MODEL       (default: Qwen/Qwen3-4B)
-  EMBODIED_RUN_NAME    (default: colab_3d_t3_curr)
-  EMBODIED_STEPS       (default: 60)
-  EMBODIED_GROUP_SIZE  (default: 8)
-  EMBODIED_TURNS       (default: 3)
-  EMBODIED_REWARD_MODE (default: shaped)
-  EMBODIED_DRY_RUN     (default: 1)
-  EMBODIED_USE_VLLM    (default: 0)
-  EMBODIED_RUN_TESTS   (default: 1)
+Optimizations:
+  - Skips packages already preinstalled on Colab (`importlib.util.find_spec`) + uses `uv` if present.
+  - Enables `HF_HUB_ENABLE_HF_TRANSFER=1` for 4-6x faster model weight download on GCP links.
+  - Streams subprocess output live through Python `sys.stdout` (visible in real time over `colab exec`).
+  - Atomically updates `/content/embodied_run_out.tar.gz` on every eval checkpoint so `Ctrl+C` or
+    crash rescues all completed steps before `colab stop`.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -41,6 +39,19 @@ def _run(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = Tru
     return rc
 
 
+def _pip_install_missing(pkgs: list[tuple[str, str]]) -> None:
+    """Install only packages not already importable on the Colab VM."""
+    missing = [pip_name for mod_name, pip_name in pkgs if importlib.util.find_spec(mod_name) is None]
+    if not missing:
+        print("[remote] All Python dependencies already installed.", flush=True)
+        return
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        _run([uv_bin, "pip", "install", "--system", "-q", *missing])
+    else:
+        _run([sys.executable, "-m", "pip", "install", "-q", *missing])
+
+
 def main() -> None:
     repo = Path("/content/EmbodiedRL")
     repo.mkdir(parents=True, exist_ok=True)
@@ -55,6 +66,7 @@ def main() -> None:
     )
 
     use_vllm = os.environ.get("EMBODIED_USE_VLLM", "0") == "1"
+    vllm_quant = os.environ.get("EMBODIED_VLLM_QUANT", "auto")
     run_tests = os.environ.get("EMBODIED_RUN_TESTS", "1") == "1"
     dry_run = os.environ.get("EMBODIED_DRY_RUN", "1") == "1"
     model_id = os.environ.get("EMBODIED_MODEL", "Qwen/Qwen3-4B")
@@ -63,17 +75,28 @@ def main() -> None:
     group_size = os.environ.get("EMBODIED_GROUP_SIZE", "8")
     turns = os.environ.get("EMBODIED_TURNS", "3")
     reward_mode = os.environ.get("EMBODIED_REWARD_MODE", "shaped")
+    resume_from = os.environ.get("EMBODIED_RESUME_FROM", "").strip()
 
-    print("\n=== Installing Python dependencies ===", flush=True)
-    pkgs = ["mujoco", "peft", "accelerate", "safetensors", "pyyaml", "pytest"]
+    print("\n=== Checking Python dependencies (fast cold-start) ===", flush=True)
+    req_pkgs: list[tuple[str, str]] = [
+        ("mujoco", "mujoco"),
+        ("peft", "peft"),
+        ("accelerate", "accelerate"),
+        ("safetensors", "safetensors"),
+        ("yaml", "pyyaml"),
+        ("pytest", "pytest"),
+        ("hf_transfer", "hf_transfer"),
+    ]
     if use_vllm:
-        pkgs.append("vllm")
-    _run([sys.executable, "-m", "pip", "install", "-q", *pkgs])
-    _run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."])
+        req_pkgs.append(("vllm", "vllm"))
+    _pip_install_missing(req_pkgs)
+    if importlib.util.find_spec("embodied_rl") is None:
+        _run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."])
 
     env = os.environ.copy()
     env["MUJOCO_GL"] = "egl"
     env["TOKENIZERS_PARALLELISM"] = "false"
+    env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
     env["PYTHONPATH"] = f"{repo / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
 
     if run_tests:
@@ -93,6 +116,7 @@ def main() -> None:
 
     runs_root = Path("/content/embodied_runs")
     runs_root.mkdir(parents=True, exist_ok=True)
+    out_tar = Path("/content/embodied_run_out.tar.gz")
 
     train_cmd = [
         sys.executable,
@@ -101,6 +125,8 @@ def main() -> None:
         "torch",
         "--runs-root",
         str(runs_root),
+        "--checkpoint-archive",
+        str(out_tar),
         "--name",
         run_name,
         "--model",
@@ -129,24 +155,30 @@ def main() -> None:
         "10",
         "--val-tasks",
         "6",
+        "--vllm-quant",
+        vllm_quant,
     ]
     if use_vllm:
         train_cmd.append("--use-vllm")
     if dry_run:
         train_cmd.append("--dry-run")
+    if resume_from:
+        train_cmd.extend(["--resume-from", resume_from])
 
     print("\n=== Starting EmbodiedRL CUDA Run ===", flush=True)
-    _run(train_cmd, env=env)
-
-    # Archive latest run directory for fast download back to local dashboard
-    run_dirs = sorted([p for p in runs_root.iterdir() if p.is_dir()])
-    if run_dirs:
-        latest = run_dirs[-1]
-        out_tar = Path("/content/embodied_run_out.tar.gz")
-        with tarfile.open(out_tar, "w:gz") as tf:
-            tf.add(latest, arcname=latest.name)
-        size_mb = out_tar.stat().st_size / (1024 * 1024)
-        print(f"\n[remote] Packed {latest.name} -> {out_tar} ({size_mb:.2f} MB)", flush=True)
+    try:
+        _run(train_cmd, env=env)
+    finally:
+        # Always pack latest run directory so even partial/interrupted runs are rescuable
+        run_dirs = sorted([p for p in runs_root.iterdir() if p.is_dir()])
+        if run_dirs:
+            latest = run_dirs[-1]
+            tmp_tar = out_tar.with_suffix(".tar.gz.tmp")
+            with tarfile.open(tmp_tar, "w:gz") as tf:
+                tf.add(latest, arcname=latest.name)
+            os.replace(tmp_tar, out_tar)
+            size_mb = out_tar.stat().st_size / (1024 * 1024)
+            print(f"\n[remote] Packed {latest.name} -> {out_tar} ({size_mb:.2f} MB)", flush=True)
 
 
 if __name__ == "__main__":

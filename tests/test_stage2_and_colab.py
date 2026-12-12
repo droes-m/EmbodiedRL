@@ -15,7 +15,7 @@ from embodied_rl.sandbox.linux_seccomp import (
 )
 from embodied_rl.tasks import generate_task
 from embodied_rl.train.base import CompletionSample, stitch_multiturn_samples
-from embodied_rl.train.torch_grpo import TorchGRPOTrainer
+from embodied_rl.train.torch_grpo import TorchGRPOTrainer, has_token_repetition_loop
 
 
 def test_2a_peg_in_hole_curriculum_levels() -> None:
@@ -118,3 +118,19 @@ def test_linux_seccomp_bpf_programs_and_torch_backend_contract() -> None:
         "load_adapters",
     ):
         assert hasattr(TorchGRPOTrainer, method)
+
+
+def test_token_id_repetition_loop_detector() -> None:
+    # Normal diverse token stream should not trigger
+    normal = list(range(100, 350))
+    assert not has_token_repetition_loop(normal)
+
+    # 3x consecutive repeated 16-token block should trigger
+    block = list(range(500, 516))
+    looping = list(range(1, 80)) + block * 3
+    assert has_token_repetition_loop(looping)
+
+    # 4x non-consecutive repeated 12-token block inside tail should trigger
+    chunk = list(range(700, 712))
+    noisy_loop = list(range(1, 60)) + chunk + [9, 8] + chunk + [7, 6] + chunk + [5, 4] + chunk
+    assert has_token_repetition_loop(noisy_loop)

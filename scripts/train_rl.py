@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import sys
+import tarfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +57,22 @@ def _get_peak_mem_gb(backend: str) -> float:
     return 0.0
 
 
+def _parallel_map(fn, items: list) -> list:
+    """Run sandboxed MuJoCo evaluations concurrently across CPU cores (each worker is a subprocess)."""
+    if len(items) <= 1:
+        return [fn(x) for x in items]
+    max_workers = min(len(items), os.cpu_count() or 4, 8)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(fn, items))
+
+
+def _write_atomic_archive(run_dir: Path, archive_path: Path) -> None:
+    tmp_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
+    with tarfile.open(tmp_path, "w:gz") as tf:
+        tf.add(run_dir, arcname=run_dir.name)
+    os.replace(tmp_path, archive_path)
+
+
 def rollout_tasks(
     trainer: PolicyBackend,
     specs: list,
@@ -64,33 +83,26 @@ def rollout_tasks(
     temperature: float,
     trace_points: int = 4,
 ) -> list[dict]:
-    """Run 1..N-turn batched rollouts with RHO-REaaS probe/eval isolation & FreeHand budget meter.
-
-    - turns == 1: single-turn direct evaluation on held-out eval_seeds.
-    - turns == 2: Turn-1 eval + disjoint probe_seeds feedback if probe fails -> Turn-2 repair.
-    - turns >= 3: Agentic `# probe` vs `# submit` loop (up to `turns - 1` probes) with
-      FreeHand budget meter; submitting early (`# submit`) locks in immediately, while
-      `# probe` (or an unsolved probe) feeds back telemetry + `print()` + `self.debug`.
-    """
+    """Run 1..N-turn batched rollouts with RHO-REaaS probe/eval isolation & FreeHand budget meter."""
     t1_samples = trainer.generate_batch(
         [s.prompt for s in specs],
         max_tokens=max_tokens,
         temperature=temperature,
     )
-    t1_evals = [
-        evaluate_controller(
-            sample.completion_text, spec, reward_mode=reward_mode, trace_points=trace_points
-        )
-        for sample, spec in zip(t1_samples, specs, strict=True)
-    ]
+    t1_evals = _parallel_map(
+        lambda pair: evaluate_controller(
+            pair[0].completion_text, pair[1], reward_mode=reward_mode, trace_points=trace_points
+        ),
+        list(zip(t1_samples, specs, strict=True)),
+    )
 
     records: list[dict] = []
     convs: list[list[dict[str, str]]] = []
     active_indices: list[int] = []
     max_probes = max(1, turns - 1)
+    need_probe1: list[int] = []
 
     for idx, (spec, s1, ev1) in enumerate(zip(specs, t1_samples, t1_evals, strict=True)):
-        _, intent = parse_code_intent(s1.completion_text)
         convs.append(
             [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -115,26 +127,37 @@ def rollout_tasks(
             }
         )
         if turns >= 2:
-            # In turns >= 3 agentic mode, explicit `# submit` with valid code can finalize in 1 turn
-            # if it already passes probe_seeds; otherwise run probe feedback.
             if ev1.valid or ev1.error_type in ("runtime_error", "invalid_action", "timeout", "memory_limit"):
-                probe1 = probe_controller(
-                    s1.completion_text,
-                    spec,
-                    reward_mode=reward_mode,
-                    trace_points=trace_points,
-                )
+                need_probe1.append(idx)
             else:
-                probe1 = ev1
-            records[idx]["probe1_eval"] = probe1
+                records[idx]["probe1_eval"] = ev1
+
+    if need_probe1:
+        probe1_results = _parallel_map(
+            lambda i: probe_controller(
+                records[i]["turn1_sample"].completion_text,
+                records[i]["spec"],
+                reward_mode=reward_mode,
+                trace_points=trace_points,
+            ),
+            need_probe1,
+        )
+        for i, pr in zip(need_probe1, probe1_results, strict=True):
+            records[i]["probe1_eval"] = pr
+
+    if turns >= 2:
+        for idx, rec in enumerate(records):
+            spec = rec["spec"]
+            probe1 = rec["probe1_eval"]
+            _, intent = parse_code_intent(rec["turn1_sample"].completion_text)
             should_continue = (intent == "probe") or (probe1.success_rate < 1.0)
             if turns >= 3 and intent == "submit" and probe1.success_rate >= 1.0:
                 should_continue = False
             if should_continue:
-                records[idx]["probes_used"] = 1
+                rec["probes_used"] = 1
                 budget = (1, max_probes) if turns >= 3 else None
                 fb = format_simulator_feedback(probe1, spec, probe_budget=budget)
-                records[idx]["feedback"] = fb
+                rec["feedback"] = fb
                 convs[idx].append({"role": "user", "content": fb})
                 active_indices.append(idx)
 
@@ -149,49 +172,65 @@ def rollout_tasks(
             temperature=temperature,
         )
         next_active: list[int] = []
+        to_finalize: list[tuple[int, CompletionSample]] = []
         is_last_turn = turn_num == turns
 
         for idx, s_cur in zip(active_indices, batch_samples, strict=True):
-            rec = records[idx]
-            spec = rec["spec"]
-            rec["turn_samples"].append(s_cur)
+            records[idx]["turn_samples"].append(s_cur)
             convs[idx].append({"role": "assistant", "content": s_cur.completion_text})
-            _, intent = parse_code_intent(s_cur.completion_text)
 
-            if not is_last_turn:
-                # Intermediate turn in turns >= 3: run probe_seeds only
-                probe_cur = probe_controller(
-                    s_cur.completion_text,
-                    spec,
+        if not is_last_turn:
+            probe_results = _parallel_map(
+                lambda pair: probe_controller(
+                    pair[1].completion_text,
+                    records[pair[0]]["spec"],
                     reward_mode=reward_mode,
                     trace_points=trace_points,
-                )
+                ),
+                list(zip(active_indices, batch_samples, strict=True)),
+            )
+            for idx, s_cur, probe_cur in zip(active_indices, batch_samples, probe_results, strict=True):
+                rec = records[idx]
+                _, intent = parse_code_intent(s_cur.completion_text)
                 if intent == "probe" or probe_cur.success_rate < 1.0:
                     rec["probes_used"] += 1
                     fb = format_simulator_feedback(
                         probe_cur,
-                        spec,
+                        rec["spec"],
                         probe_budget=(rec["probes_used"], max_probes),
                     )
                     rec["feedback"] = fb
                     convs[idx].append({"role": "user", "content": fb})
                     next_active.append(idx)
-                    continue
+                else:
+                    to_finalize.append((idx, s_cur))
+        else:
+            to_finalize = list(zip(active_indices, batch_samples, strict=True))
 
-            # Finalize this trajectory on held-out eval_seeds (fresh isolated sandbox)
-            ev1 = rec["turn1_eval"]
-            ev_last = evaluate_controller(
-                s_cur.completion_text, spec, reward_mode=reward_mode, trace_points=trace_points
+        if to_finalize:
+            final_evals = _parallel_map(
+                lambda pair: evaluate_controller(
+                    pair[1].completion_text,
+                    records[pair[0]]["spec"],
+                    reward_mode=reward_mode,
+                    trace_points=trace_points,
+                ),
+                to_finalize,
             )
-            combined: CompletionSample = trainer.build_nturn_sample(rec["turn_samples"])
-            rec["turn2_sample"] = s_cur
-            rec["turn2_eval"] = ev_last
-            rec["final_sample"] = combined
-            rec["final_eval"] = ev_last
-            rec["best_code_text"] = (
-                s_cur.completion_text if ev_last.mean_reward >= ev1.mean_reward else rec["turn1_sample"].completion_text
-            )
-            rec["repaired"] = ev_last.mean_reward > (ev1.mean_reward + 1e-4)
+            for (idx, s_cur), ev_last in zip(to_finalize, final_evals, strict=True):
+                rec = records[idx]
+                ev1 = rec["turn1_eval"]
+                combined: CompletionSample = trainer.build_nturn_sample(rec["turn_samples"])
+                rec["turn2_sample"] = s_cur
+                rec["turn2_eval"] = ev_last
+                rec["final_sample"] = combined
+                rec["final_eval"] = ev_last
+                rec["best_code_text"] = (
+                    s_cur.completion_text
+                    if ev_last.mean_reward >= ev1.mean_reward
+                    else rec["turn1_sample"].completion_text
+                )
+                rec["repaired"] = ev_last.mean_reward > (ev1.mean_reward + 1e-4)
 
         active_indices = next_active
 
@@ -285,8 +324,20 @@ def main() -> None:
     parser.add_argument("--model", default="mlx-community/Qwen3-1.7B-4bit")
     parser.add_argument("--backend", choices=["auto", "mlx", "torch"], default="auto")
     parser.add_argument("--use-vllm", action="store_true", help="CUDA only: enable colocated vLLM rollout engine.")
+    parser.add_argument(
+        "--vllm-quant",
+        choices=["auto", "fp8", "none"],
+        default="auto",
+        help="CUDA vLLM quantization: auto (FP8 on L4 SM>=8.9, BF16 on A100), fp8, or none (BF16 + CPU offload on L4).",
+    )
     parser.add_argument("--load-in-4bit", action="store_true", help="CUDA only: 4-bit QLoRA (default is BF16 LoRA).")
     parser.add_argument("--runs-root", type=Path, default=Path("runs"), help="Root directory for run logs & checkpoints.")
+    parser.add_argument(
+        "--checkpoint-archive",
+        type=Path,
+        default=None,
+        help="Optional .tar.gz path updated atomically after every eval checkpoint (for preemption-safe rescue).",
+    )
     parser.add_argument(
         "--family",
         choices=["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"],
@@ -370,6 +421,7 @@ def main() -> None:
         logit_chunk_size=args.logit_chunk_size,
         enable_thinking=args.enable_thinking,
         use_vllm=args.use_vllm,
+        vllm_quantization=args.vllm_quant,
         load_in_4bit=args.load_in_4bit,
     )
     trainer = create_trainer(cfg)
@@ -633,6 +685,9 @@ def main() -> None:
 
         with metrics_path.open("a") as mf:
             mf.write(json.dumps(row) + "\n")
+
+        if args.checkpoint_archive is not None and (step % args.eval_every == 0 or step == total_steps):
+            _write_atomic_archive(run_dir, args.checkpoint_archive)
 
         val_str = (
             f" | val_r={row['val_mean_reward']:.3f} val_succ={100*row['val_success_rate']:.0f}%"

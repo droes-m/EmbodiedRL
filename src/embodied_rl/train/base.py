@@ -66,7 +66,9 @@ class GRPOConfig:
     # CUDA / Colab Pro options (ignored by MLX backend)
     use_vllm: bool = False
     load_in_4bit: bool = False
-    vllm_gpu_memory_utilization: float = 0.45
+    vllm_gpu_memory_utilization: float = 0.48
+    vllm_max_model_len: int = 8192
+    vllm_quantization: Literal["auto", "fp8", "none"] = "auto"
 
 
 @dataclass

@@ -128,7 +128,7 @@ class SandboxedControllerClient:
             "VECLIB_MAXIMUM_THREADS": "1",
         }
         cmd = [sys.executable, "-I", "-u", str(WORKER_SCRIPT)]
-        preexec = None
+        popen_extra: dict = {}
         if self.use_seatbelt:
             profile_text = _build_seatbelt_profile()
             fd, path_str = tempfile.mkstemp(prefix="embodied_rl_", suffix=".sb")
@@ -137,10 +137,11 @@ class SandboxedControllerClient:
             self._profile_file = Path(path_str)
             cmd = [SANDBOX_EXEC, "-f", path_str, *cmd]
         elif sys.platform.startswith("linux"):
-            from embodied_rl.sandbox.linux_seccomp import drop_root_privileges_linux
-
             env["EMBODIED_RL_LINUX_SECCOMP"] = "1"
-            preexec = drop_root_privileges_linux
+            # Thread-safe C-level privilege drop (avoids unsafe preexec_fn inside multithreaded CUDA)
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                popen_extra["user"] = 65534
+                popen_extra["group"] = 65534
 
         self._proc = subprocess.Popen(
             cmd,
@@ -151,7 +152,7 @@ class SandboxedControllerClient:
             env=env,
             cwd="/tmp",
             bufsize=1,
-            preexec_fn=preexec,
+            **popen_extra,
         )
         resp = self._rpc(
             {"cmd": "load", "code": self.code, "capture_prints": self.capture_prints},

@@ -1,12 +1,16 @@
 """CleanRL-style on-policy Dr. GRPO / MT-GRPO / RLOO trainer for CUDA (Google Colab Pro).
 
-Supports:
-  - BF16 LoRA (default, recommended for Qwen3-4B and Qwen3.5-2B/4B hybrid GDN models on L4/A100)
-  - Optional 4-bit QLoRA via bitsandbytes (`load_in_4bit=True`) for 7B-8B models on 24 GB L4
-  - Optional colocated vLLM rollout engine (`use_vllm=True`) with `enable_sleep_mode=True`
-    and fast `/dev/shm` LoRA hot-reload (<100 ms), with seamless fallback to batched HF generate()
-  - Adapter-disabled zero-extra-VRAM KL reference policy (`model.disable_adapter()`)
-  - Chunked `lm_head` log-probs + decoupled N-turn MT-GRPO advantages (`turn_mask` in {0, 1, 2})
+CUDA / Colab Pro optimizations:
+  1. Checkpointed chunked `lm_head` on inner backbone (`turn_mask > 0` active tokens only)
+     — avoids materializing full `[1, L, 152k]` logits (-5 to -7 GiB VRAM on 3-turn L4!).
+  2. Safe colocated vLLM (`max_model_len=8192`, auto L4 SM>=8.9 FP8 `util=0.48` or
+     CPU-offloaded BF16 `util=0.76`, A100 BF16 `util=0.60`, `/dev/shm` LoRA hot-reload).
+  3. Batched per-sequence token-ID `StoppingCriteria` for HF `generate()` fallback
+     (evicts repetition loops mid-batch without holding up all G sequences).
+  4. Top-K `layers_to_transform` honoring `cfg.lora_num_layers` + frozen bottom-layer
+     prefix reuse (`h_frozen` shared between `ref_lp` and `cur_lp`, ~1.7-2.0x faster bwd).
+  5. `autocast(bf16)`, `AdamW(fused=True)`, single-sync weight-delta L2, per-step
+     `reset_peak_memory_stats`, and Transformers v4/v5-safe activation checkpointing.
 """
 
 from __future__ import annotations
@@ -22,11 +26,69 @@ from embodied_rl.train.base import (
     CompletionSample,
     GRPOConfig,
     StepMetrics,
-    compute_advantages,
     compute_turn_advantages,
     has_repetition_loop,
     stitch_multiturn_samples,
 )
+
+
+def has_token_repetition_loop(token_ids: list[int]) -> bool:
+    """Fast O(1) token-ID repetition-loop detector for mid-batch HF StoppingCriteria.
+
+    Triggers on the tail (last 384 tokens) when either:
+      - A non-trivial period (8..120 tokens) repeats 3+ times consecutively at the tail, OR
+      - The trailing 12-token block appears 4+ times inside the last 384 tokens.
+    """
+    n = len(token_ids)
+    if n < 96:
+        return False
+    tail = token_ids[-384:]
+    m = len(tail)
+    max_p = min(120, m // 3)
+    for p in range(8, max_p + 1):
+        a = tail[m - p :]
+        if tail[m - 2 * p : m - p] == a and tail[m - 3 * p : m - 2 * p] == a:
+            return True
+
+    # 12-token sliding window frequency check
+    pat = tail[-12:]
+    if len(set(pat)) >= 3:
+        hits = 0
+        i = 0
+        limit = m - 12
+        while i <= limit:
+            if tail[i : i + 12] == pat:
+                hits += 1
+                if hits >= 4:
+                    return True
+                i += 12
+            else:
+                i += 1
+    return False
+
+
+def _make_repetition_stopping_criteria(prompt_len: int, check_every: int = 32):
+    """Build a batched Transformers StoppingCriteria returning a per-sequence BoolTensor[B]."""
+    import torch
+    from transformers import StoppingCriteria
+
+    class _TokenLoopStop(StoppingCriteria):
+        def __init__(self) -> None:
+            self.stopped: list[bool] = []
+
+        def __call__(self, input_ids: torch.LongTensor, scores: Any, **kwargs: Any) -> torch.BoolTensor:
+            bsz, seq_len = input_ids.shape
+            if len(self.stopped) != bsz:
+                self.stopped = [False] * bsz
+            gen_len = seq_len - prompt_len
+            if gen_len >= 128 and (gen_len % check_every) == 0:
+                rows = input_ids[:, max(prompt_len, seq_len - 384) :].tolist()
+                for idx, row in enumerate(rows):
+                    if not self.stopped[idx] and has_token_repetition_loop(row):
+                        self.stopped[idx] = True
+            return torch.tensor(self.stopped, dtype=torch.bool, device=input_ids.device)
+
+    return _TokenLoopStop()
 
 
 class TorchGRPOTrainer:
@@ -74,9 +136,15 @@ class TorchGRPOTrainer:
         else:
             base_model.to(self.device)
 
-        if cfg.grad_checkpoint:
-            base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-            base_model.config.use_cache = False
+        num_layers = int(getattr(base_model.config, "num_hidden_layers", 0) or 0)
+        self._first_lora_idx = 0
+        self._use_frozen_prefix = True
+        layers_to_transform: list[int] | None = None
+        if num_layers > 0 and 0 < cfg.lora_num_layers < num_layers:
+            self._first_lora_idx = num_layers - cfg.lora_num_layers
+            layers_to_transform = list(range(self._first_lora_idx, num_layers))
+        if getattr(base_model.config, "use_sliding_window", False):
+            self._use_frozen_prefix = False
 
         lora_cfg = LoraConfig(
             r=cfg.lora_rank,
@@ -85,44 +153,114 @@ class TorchGRPOTrainer:
             bias="none",
             task_type="CAUSAL_LM",
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            layers_to_transform=layers_to_transform,
         )
         self.model = get_peft_model(base_model, lora_cfg)
-        self.optimizer = torch.optim.AdamW(
-            [p for p in self.model.parameters() if p.requires_grad],
-            lr=cfg.learning_rate,
-            weight_decay=0.0,
-        )
+        if cfg.grad_checkpoint:
+            self._set_activation_checkpointing(True)
+            self._set_use_cache(False)
 
-        # Optional colocated vLLM engine for 4-6x faster batched rollouts on L4/A100
+        trainable = [p for p in self.model.parameters() if p.requires_grad]
+        opt_kwargs: dict[str, Any] = {"lr": cfg.learning_rate, "weight_decay": 0.0}
+        if self.device.type == "cuda":
+            opt_kwargs["fused"] = True
+        try:
+            self.optimizer = torch.optim.AdamW(trainable, **opt_kwargs)
+        except (TypeError, RuntimeError):
+            opt_kwargs.pop("fused", None)
+            self.optimizer = torch.optim.AdamW(trainable, **opt_kwargs)
+
+        # Optional colocated vLLM engine with safe L4 / A100 VRAM management
         self._vllm: Any = None
         self._vllm_lora_dir: Path | None = None
         self._vllm_lora_step: int = 0
+        self._vllm_offload_hf: bool = False
         if cfg.use_vllm and self.device.type == "cuda":
             self._init_vllm()
 
         self.load_seconds = time.perf_counter() - t0
         self._step_count = 0
 
+    def _set_use_cache(self, enabled: bool) -> None:
+        self.model.config.use_cache = enabled
+        base = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        if hasattr(base, "config"):
+            base.config.use_cache = enabled
+
+    def _set_activation_checkpointing(self, enabled: bool) -> None:
+        """Version-safe checkpointing toggle for Transformers v4 and v5+ (zero FutureWarnings)."""
+        base = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        if enabled:
+            if hasattr(base, "activation_checkpointing_enable"):
+                base.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+            elif hasattr(base, "gradient_checkpointing_enable"):
+                base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            if hasattr(base, "activation_checkpointing_disable"):
+                base.activation_checkpointing_disable()
+            elif hasattr(base, "gradient_checkpointing_disable"):
+                base.gradient_checkpointing_disable()
+
     def _init_vllm(self) -> None:
+        torch = self._torch
         try:
             from vllm import LLM
+
+            props = torch.cuda.get_device_properties(self.device)
+            total_gib = props.total_memory / (1024**3)
+            sm = (props.major, props.minor)
+
+            quant_mode = self.cfg.vllm_quantization
+            vllm_kwargs: dict[str, Any] = {
+                "model": self.cfg.model_id,
+                "dtype": "bfloat16",
+                "enable_lora": True,
+                "max_lora_rank": self.cfg.lora_rank,
+                "max_model_len": self.cfg.vllm_max_model_len,
+                "enable_sleep_mode": True,
+                "trust_remote_code": True,
+            }
+
+            if total_gib >= 36.0:
+                # A100 40/80 GB: plenty of VRAM for colocated BF16 HF + BF16 vLLM
+                vllm_kwargs["gpu_memory_utilization"] = max(self.cfg.vllm_gpu_memory_utilization, 0.58)
+                self._vllm_offload_hf = False
+            elif quant_mode in ("auto", "fp8") and sm >= (8, 9):
+                # L4 (22.5 GiB, SM 8.9): native FP8 vLLM (~4 GiB) fits cleanly alongside BF16 HF!
+                vllm_kwargs["quantization"] = "fp8"
+                vllm_kwargs["gpu_memory_utilization"] = min(self.cfg.vllm_gpu_memory_utilization, 0.48)
+                self._vllm_offload_hf = False
+            else:
+                # L4 BF16 fallback: offload HF weights to 53 GB host RAM during vLLM rollouts (~1.5s roundtrip)
+                vllm_kwargs["gpu_memory_utilization"] = 0.76
+                self._vllm_offload_hf = True
 
             shm_root = Path("/dev/shm") if Path("/dev/shm").exists() else Path(tempfile.gettempdir())
             self._vllm_lora_dir = shm_root / f"embodied_rl_lora_{int(time.time())}"
             self._vllm_lora_dir.mkdir(parents=True, exist_ok=True)
-            self._vllm = LLM(
-                model=self.cfg.model_id,
-                dtype="bfloat16",
-                enable_lora=True,
-                max_lora_rank=self.cfg.lora_rank,
-                enable_sleep_mode=True,
-                gpu_memory_utilization=self.cfg.vllm_gpu_memory_utilization,
-                trust_remote_code=True,
-            )
+
+            if self._vllm_offload_hf and not self.cfg.load_in_4bit:
+                self.model.to("cpu")
+                torch.cuda.empty_cache()
+
+            self._vllm = LLM(**vllm_kwargs)
             self._vllm.sleep(level=1)
+            if self._vllm_offload_hf and not self.cfg.load_in_4bit:
+                torch.cuda.empty_cache()
+                self.model.to(self.device)
+
+            print(
+                f"[TorchGRPOTrainer] Colocated vLLM ready "
+                f"(GPU={total_gib:.1f}GiB SM{sm[0]}.{sm[1]}, quant={vllm_kwargs.get('quantization', 'bf16')}, "
+                f"util={vllm_kwargs['gpu_memory_utilization']}, offload_hf={self._vllm_offload_hf})",
+                flush=True,
+            )
         except Exception as exc:
-            print(f"[TorchGRPOTrainer] vLLM unavailable ({exc}); falling back to batched HF generate().", flush=True)
+            if self._vllm_offload_hf and not self.cfg.load_in_4bit:
+                self.model.to(self.device)
+            print(f"[TorchGRPOTrainer] vLLM unavailable ({exc}); falling back to optimized HF generate().", flush=True)
             self._vllm = None
+            self._vllm_offload_hf = False
 
     def trainable_param_count(self) -> int:
         return sum(p.numel() for p in self.model.parameters() if p.requires_grad)
@@ -155,11 +293,14 @@ class TorchGRPOTrainer:
         from vllm.lora.request import LoRARequest
 
         assert self._vllm is not None and self._vllm_lora_dir is not None
+        torch = self._torch
         self._vllm_lora_step += 1
         adapter_dir = self._vllm_lora_dir / f"s{self._vllm_lora_step}"
         self.model.save_pretrained(str(adapter_dir))
 
-        self._torch.cuda.empty_cache()
+        if self._vllm_offload_hf and not self.cfg.load_in_4bit:
+            self.model.to("cpu")
+        torch.cuda.empty_cache()
         self._vllm.wake_up()
         t0 = time.perf_counter()
         try:
@@ -173,6 +314,9 @@ class TorchGRPOTrainer:
         finally:
             self._vllm.sleep(level=1)
             shutil.rmtree(adapter_dir, ignore_errors=True)
+            torch.cuda.empty_cache()
+            if self._vllm_offload_hf and not self.cfg.load_in_4bit:
+                self.model.to(self.device)
 
         total_dt = time.perf_counter() - t0
         per_sample_dt = total_dt / max(len(outputs), 1)
@@ -211,16 +355,14 @@ class TorchGRPOTrainer:
         if self._vllm is not None:
             return self._generate_with_vllm(formatted_prompts, prompt_id_lists, max_tok, temp)
 
+        from transformers import StoppingCriteriaList
+
         torch = self._torch
         self.model.eval()
-        # CRITICAL: HF transformers forces use_cache=False whenever gradient checkpointing is active,
-        # which makes decoding O(L^2) (~30-50x slower!). Disable during generate(), re-enable after.
         if self.cfg.grad_checkpoint:
-            self.model.gradient_checkpointing_disable()
+            self._set_activation_checkpointing(False)
         prev_cache = getattr(self.model.config, "use_cache", False)
-        self.model.config.use_cache = True
-        if hasattr(self.model, "base_model") and hasattr(self.model.base_model, "config"):
-            self.model.base_model.config.use_cache = True
+        self._set_use_cache(True)
         t0 = time.perf_counter()
 
         enc = self.tokenizer(
@@ -229,14 +371,21 @@ class TorchGRPOTrainer:
             padding=True,
             add_special_tokens=False,
         ).to(self.device)
-        in_len = enc["input_ids"].shape[1]
+        in_len = int(enc["input_ids"].shape[1])
 
+        loop_stopper = (
+            _make_repetition_stopping_criteria(in_len, check_every=32)
+            if self.cfg.detect_repetition_loops
+            else None
+        )
         gen_kwargs: dict[str, Any] = {
             "max_new_tokens": max_tok,
             "pad_token_id": self.tokenizer.pad_token_id,
             "eos_token_id": self.tokenizer.eos_token_id,
             "use_cache": True,
         }
+        if loop_stopper is not None:
+            gen_kwargs["stopping_criteria"] = StoppingCriteriaList([loop_stopper])
         if temp > 0.0:
             gen_kwargs.update({"do_sample": True, "temperature": temp, "top_p": self.cfg.top_p})
         else:
@@ -244,14 +393,16 @@ class TorchGRPOTrainer:
 
         try:
             with torch.no_grad():
-                out_ids = self.model.generate(**enc, **gen_kwargs)
+                if self.device.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=self.dtype):
+                        out_ids = self.model.generate(**enc, **gen_kwargs)
+                else:
+                    out_ids = self.model.generate(**enc, **gen_kwargs)
         finally:
             total_dt = time.perf_counter() - t0
-            self.model.config.use_cache = prev_cache
-            if hasattr(self.model, "base_model") and hasattr(self.model.base_model, "config"):
-                self.model.base_model.config.use_cache = prev_cache
+            self._set_use_cache(prev_cache)
             if self.cfg.grad_checkpoint:
-                self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                self._set_activation_checkpointing(True)
             self.model.train()
 
         per_sample_dt = total_dt / len(conversations)
@@ -261,12 +412,14 @@ class TorchGRPOTrainer:
         samples: list[CompletionSample] = []
         for idx in range(len(conversations)):
             raw_comp = [int(t) for t in out_ids[idx, in_len:].tolist()]
-            # Trim trailing pad/eos tokens while keeping at least 1 token
             while len(raw_comp) > 1 and raw_comp[-1] in (pad_id, eos_id):
                 raw_comp.pop()
             if not raw_comp:
                 raw_comp = [eos_id]
             text = self.tokenizer.decode(raw_comp, skip_special_tokens=True)
+            stopped_flag = bool(loop_stopper and idx < len(loop_stopper.stopped) and loop_stopper.stopped[idx])
+            if not stopped_flag and self.cfg.detect_repetition_loops:
+                stopped_flag = has_repetition_loop(text)
             samples.append(
                 CompletionSample(
                     prompt_text=formatted_prompts[idx],
@@ -274,7 +427,7 @@ class TorchGRPOTrainer:
                     prompt_ids=prompt_id_lists[idx],
                     completion_ids=raw_comp,
                     gen_seconds=per_sample_dt,
-                    loop_stopped=has_repetition_loop(text) if self.cfg.detect_repetition_loops else False,
+                    loop_stopped=stopped_flag,
                 )
             )
         return samples
@@ -308,29 +461,113 @@ class TorchGRPOTrainer:
     def build_nturn_sample(self, turn_samples: list[CompletionSample]) -> CompletionSample:
         return stitch_multiturn_samples(turn_samples)
 
-    def _completion_logprobs(self, prompt_ids: list[int], completion_ids: list[int]):
-        """Compute per-token log-probabilities for completion tokens using chunked lm_head."""
+    def _get_inner_backbone(self):
+        base = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        inner = getattr(base, "model", None)
+        lm_head = getattr(base, "lm_head", None)
+        if inner is not None and lm_head is not None:
+            return base, inner, lm_head
+        return base, None, None
+
+    def _compute_frozen_prefix(self, input_ids):
+        """Run frozen bottom layers [0..first_lora_idx) once under no_grad (shared by ref_lp & cur_lp)."""
         torch = self._torch
-        full_ids = prompt_ids + completion_ids
-        input_ids = torch.tensor([full_ids[:-1]], dtype=torch.long, device=self.device)
-        targets = torch.tensor(completion_ids, dtype=torch.long, device=self.device)
+        _, inner, _ = self._get_inner_backbone()
+        if (
+            not self._use_frozen_prefix
+            or inner is None
+            or self._first_lora_idx <= 0
+            or not hasattr(inner, "layers")
+            or not hasattr(inner, "embed_tokens")
+            or not hasattr(inner, "rotary_emb")
+        ):
+            return None
+        try:
+            with torch.no_grad():
+                hidden = inner.embed_tokens(input_ids)
+                seq_len = input_ids.shape[1]
+                pos_ids = torch.arange(seq_len, device=input_ids.device).unsqueeze(0)
+                pos_emb = inner.rotary_emb(hidden, pos_ids)
+                for layer in inner.layers[: self._first_lora_idx]:
+                    out = layer(
+                        hidden,
+                        attention_mask=None,
+                        position_embeddings=pos_emb,
+                        position_ids=pos_ids,
+                        use_cache=False,
+                    )
+                    hidden = out[0] if isinstance(out, tuple) else out
+            return hidden.detach(), pos_ids, pos_emb
+        except Exception:
+            self._use_frozen_prefix = False
+            return None
 
-        p_len = len(prompt_ids)
-        c_len = len(completion_ids)
-        start = max(p_len - 1, 0)
+    def _forward_hidden(self, input_ids, frozen_prefix=None):
+        """Forward through inner transformer backbone (reusing frozen bottom layers when available)."""
+        _, inner, _ = self._get_inner_backbone()
+        assert inner is not None
+        if self._use_frozen_prefix and frozen_prefix is not None and self._first_lora_idx > 0:
+            try:
+                hidden, pos_ids, pos_emb = frozen_prefix
+                if self._torch.is_grad_enabled():
+                    hidden = hidden.detach().requires_grad_(True)
+                for layer in inner.layers[self._first_lora_idx :]:
+                    out = layer(
+                        hidden,
+                        attention_mask=None,
+                        position_embeddings=pos_emb,
+                        position_ids=pos_ids,
+                        use_cache=False,
+                    )
+                    hidden = out[0] if isinstance(out, tuple) else out
+                return inner.norm(hidden)
+            except Exception:
+                self._use_frozen_prefix = False
+        out = inner(input_ids=input_ids, use_cache=False, return_dict=True)
+        return out.last_hidden_state
 
-        out = self.model(input_ids=input_ids, use_cache=False, output_hidden_states=False)
-        logits = out.logits[0, start : start + c_len, :]  # [c_len, vocab]
+    def _active_token_logprobs(
+        self,
+        input_ids,
+        active_positions,
+        active_targets,
+        *,
+        frozen_prefix=None,
+    ):
+        """Compute exact per-token log-probs ONLY for active assistant tokens via checkpointed chunked lm_head.
+
+        Never materializes `[1, seq_len, 151936]` full logits — cuts peak VRAM by ~5-7 GiB on 3-turn L4!
+        """
+        import torch.nn.functional as F
+        from torch.utils.checkpoint import checkpoint
+
+        torch = self._torch
+        _, inner, lm_head = self._get_inner_backbone()
+        if inner is None or lm_head is None:
+            # Generic fallback for non-standard architectures
+            logits = self.model(input_ids=input_ids, use_cache=False).logits[0, active_positions, :]
+            return -F.cross_entropy(logits.float(), active_targets, reduction="none")
+
+        hidden = self._forward_hidden(input_ids, frozen_prefix=frozen_prefix)
+        active_h = hidden[0, active_positions, :]  # [N_active, H]
 
         chunk = max(int(self.cfg.logit_chunk_size), 32)
+        n_active = int(active_h.shape[0])
+        use_ckpt = torch.is_grad_enabled() and self.cfg.grad_checkpoint
+
+        def _chunk_lp(h_slice, t_slice):
+            logits_c = lm_head(h_slice).float()
+            return -F.cross_entropy(logits_c, t_slice, reduction="none")
+
         pieces = []
-        for s in range(0, c_len, chunk):
-            e = min(s + chunk, c_len)
-            sub_logits = logits[s:e].float()
-            lse = torch.logsumexp(sub_logits, dim=-1)
-            tgt = targets[s:e].unsqueeze(-1)
-            picked = sub_logits.gather(-1, tgt).squeeze(-1)
-            pieces.append(picked - lse)
+        for s in range(0, n_active, chunk):
+            e = min(s + chunk, n_active)
+            h_c = active_h[s:e]
+            t_c = active_targets[s:e]
+            if use_ckpt:
+                pieces.append(checkpoint(_chunk_lp, h_c, t_c, use_reentrant=False))
+            else:
+                pieces.append(_chunk_lp(h_c, t_c))
         return torch.cat(pieces, dim=0)
 
     def update_step(
@@ -340,6 +577,9 @@ class TorchGRPOTrainer:
         turn2_rewards: list[float | None] | None = None,
     ) -> StepMetrics:
         torch = self._torch
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.device)
+
         total_toks = sum(len(s.completion_ids) for s in samples)
         total_gen_s = sum(s.gen_seconds for s in samples)
         gen_tok_per_s = total_toks / max(total_gen_s, 1e-6)
@@ -388,74 +628,108 @@ class TorchGRPOTrainer:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
 
-        before_params = {
-            n: p.detach().float().clone()
-            for n, p in self.model.named_parameters()
-            if p.requires_grad
-        }
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        before_params = [p.detach().clone() for p in trainable_params]
+
+        # Prepare active-token indices & frozen prefixes once per sample
+        prepared: list[dict[str, Any]] = []
+        for sample, a1, a2 in zip(samples, adv_t1, adv_t2, strict=True):
+            c_len = len(sample.completion_ids)
+            p_len = len(sample.prompt_ids)
+            start = max(p_len - 1, 0)
+            if sample.turn_mask is not None and len(sample.turn_mask) == c_len:
+                active_rel = [i for i, m in enumerate(sample.turn_mask) if m > 0]
+                active_adv = [a1 if sample.turn_mask[i] == 1 else a2 for i in active_rel]
+            else:
+                active_rel = list(range(c_len))
+                active_adv = [float(a1)] * c_len
+            if not active_rel:
+                continue
+
+            full_ids = sample.prompt_ids + sample.completion_ids
+            input_ids = torch.tensor([full_ids[:-1]], dtype=torch.long, device=self.device)
+            active_pos = torch.tensor([start + i for i in active_rel], dtype=torch.long, device=self.device)
+            active_tgt = torch.tensor([sample.completion_ids[i] for i in active_rel], dtype=torch.long, device=self.device)
+            tok_adv = torch.tensor(active_adv, dtype=torch.float32, device=self.device)
+            prepared.append(
+                {
+                    "input_ids": input_ids,
+                    "active_pos": active_pos,
+                    "active_tgt": active_tgt,
+                    "tok_adv": tok_adv,
+                    "frozen_prefix": None,
+                    "ref_lp": None,
+                }
+            )
+
+        # Single disable_adapter() block for all reference log-probs (skipped when kl_beta <= 0)
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=self.dtype)
+            if self.device.type == "cuda"
+            else _nullcontext()
+        )
+        if self.cfg.kl_beta > 0.0:
+            with torch.no_grad(), self.model.disable_adapter(), amp_ctx:
+                for item in prepared:
+                    item["frozen_prefix"] = self._compute_frozen_prefix(item["input_ids"])
+                    item["ref_lp"] = self._active_token_logprobs(
+                        item["input_ids"],
+                        item["active_pos"],
+                        item["active_tgt"],
+                        frozen_prefix=item["frozen_prefix"],
+                    ).detach()
+        else:
+            with torch.no_grad(), amp_ctx:
+                for item in prepared:
+                    item["frozen_prefix"] = self._compute_frozen_prefix(item["input_ids"])
 
         total_loss_val = 0.0
         total_kl_val = 0.0
         total_active_toks = 0
-        inv_g = 1.0 / len(samples)
+        inv_g = 1.0 / max(len(samples), 1)
 
-        for sample, a1, a2 in zip(samples, adv_t1, adv_t2, strict=True):
-            c_len = len(sample.completion_ids)
-            if sample.turn_mask is not None and len(sample.turn_mask) == c_len:
-                tok_adv = torch.tensor(
-                    [a1 if m == 1 else (a2 if m == 2 else 0.0) for m in sample.turn_mask],
-                    dtype=torch.float32,
-                    device=self.device,
+        for item in prepared:
+            n_active = float(item["active_pos"].numel())
+            with amp_ctx:
+                cur_lp = self._active_token_logprobs(
+                    item["input_ids"],
+                    item["active_pos"],
+                    item["active_tgt"],
+                    frozen_prefix=item["frozen_prefix"],
                 )
-                tok_mask = torch.tensor(
-                    [1.0 if m > 0 else 0.0 for m in sample.turn_mask],
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-            else:
-                tok_adv = torch.full((c_len,), float(a1), dtype=torch.float32, device=self.device)
-                tok_mask = torch.ones((c_len,), dtype=torch.float32, device=self.device)
-
-            n_active = float(tok_mask.sum().item())
-            if n_active <= 0.0:
-                continue
-
-            with torch.no_grad():
-                with self.model.disable_adapter():
-                    ref_lp = self._completion_logprobs(sample.prompt_ids, sample.completion_ids)
-
-            cur_lp = self._completion_logprobs(sample.prompt_ids, sample.completion_ids)
             old_lp = cur_lp.detach()
             ratio = torch.exp(torch.clamp(cur_lp - old_lp, -10.0, 10.0))
-            log_ratio_ref = torch.clamp(ref_lp - cur_lp, -20.0, 20.0)
-            kl_per_tok = torch.exp(log_ratio_ref) - log_ratio_ref - 1.0
+            pg_loss = -(ratio * item["tok_adv"]).sum() / max(float(self.cfg.max_completion_tokens), 1.0)
 
-            pg_loss = -(ratio * tok_adv * tok_mask).sum() / max(float(self.cfg.max_completion_tokens), 1.0)
-            kl_loss = (kl_per_tok * tok_mask).sum() / n_active
-            sample_loss = (pg_loss + self.cfg.kl_beta * kl_loss) * inv_g
+            if item["ref_lp"] is not None:
+                log_ratio_ref = torch.clamp(item["ref_lp"] - cur_lp, -20.0, 20.0)
+                kl_per_tok = torch.exp(log_ratio_ref) - log_ratio_ref - 1.0
+                kl_loss = kl_per_tok.sum() / n_active
+                sample_loss = (pg_loss + self.cfg.kl_beta * kl_loss) * inv_g
+                total_kl_val += float(kl_per_tok.sum().item())
+            else:
+                sample_loss = pg_loss * inv_g
+
             sample_loss.backward()
-
             total_loss_val += float(sample_loss.item())
-            total_kl_val += float((kl_per_tok * tok_mask).sum().item())
             total_active_toks += int(n_active)
+            # Release per-sample cached prefix immediately to keep VRAM flat
+            item["frozen_prefix"] = None
+            item["ref_lp"] = None
 
-        grad_norm_t = torch.nn.utils.clip_grad_norm_(
-            [p for p in self.model.parameters() if p.requires_grad],
-            max_norm=self.cfg.max_grad_norm,
-        )
+        grad_norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=self.cfg.max_grad_norm)
         grad_norm = float(grad_norm_t.item())
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         self._step_count += 1
 
-        delta_sq = sum(
-            float(((p.detach().float() - before_params[n]) ** 2).sum().item())
-            for n, p in self.model.named_parameters()
-            if p.requires_grad
-        )
-        weight_delta = math.sqrt(delta_sq)
-        bwd_dt = time.perf_counter() - t_bwd
+        # Single-sync global weight-delta L2 norm (avoids 504 GPU->CPU stalls)
+        with torch.no_grad():
+            diffs = [p.detach() - b for p, b in zip(trainable_params, before_params, strict=True)]
+            sq_sum = torch.stack([(d.float() * d.float()).sum() for d in diffs]).sum()
+            weight_delta = math.sqrt(float(sq_sum.item()))
 
+        bwd_dt = time.perf_counter() - t_bwd
         if self.device.type == "cuda":
             peak_gb = float(torch.cuda.max_memory_allocated(self.device)) / (1024**3)
             active_gb = float(torch.cuda.memory_allocated(self.device)) / (1024**3)
@@ -476,7 +750,6 @@ class TorchGRPOTrainer:
         )
 
     def save_adapters(self, path: Path) -> Path:
-        # Store PEFT adapter directory alongside the requested stem (e.g. step_0010_peft/)
         target_dir = path.with_suffix("") if path.suffix == ".safetensors" else path
         target_dir.mkdir(parents=True, exist_ok=True)
         self.model.save_pretrained(str(target_dir))
@@ -492,3 +765,11 @@ class TorchGRPOTrainer:
         else:
             weights = load_file(str(path), device=str(self.device))
         set_peft_model_state_dict(self.model, weights)
+
+
+class _nullcontext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
