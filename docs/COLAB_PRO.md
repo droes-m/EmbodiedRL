@@ -2,7 +2,28 @@
 
 EmbodiedRL uses the **exact same simulation, sandbox, evaluator, harness, and CLI** on Apple Silicon (MLX) and Google Colab Pro (CUDA PyTorch + PEFT + optional vLLM).
 
-## 1. Colab Pro Setup Cell
+## 1. Local 1-Command CLI Launcher (`google-colab-cli`, Recommended)
+
+Run straight from your local macOS terminal via [scripts/run_colab_cli.sh](../scripts/run_colab_cli.sh):
+
+```bash
+# Attached mode (live log + 15s local dashboard sync + auto-download & stop on exit)
+./scripts/run_colab_cli.sh --full --skip-tests --use-vllm --steps 40 --name colab_l4_run
+
+# Detached "close laptop lid & sleep" mode (recommended for overnight runs!):
+# Mounts Google Drive, mirrors every checkpoint + log to Drive, and auto-unassigns the VM on completion (0 idle CUs).
+./scripts/run_colab_cli.sh --full --skip-tests --use-vllm --steps 40 --name colab_l4_overnight --detach --drive
+
+# Detached without Drive (VM stays alive until you fetch & stop):
+./scripts/run_colab_cli.sh --full --skip-tests --use-vllm --steps 40 --name colab_l4_bg --detach
+
+# Monitor / fetch any detached session anytime:
+./scripts/run_colab_cli.sh --status --session embodied_cli --name colab_l4_bg   # check status + sync dashboard
+./scripts/run_colab_cli.sh --tail   --session embodied_cli --name colab_l4_bg   # live poll (Ctrl+C keeps VM alive)
+./scripts/run_colab_cli.sh --fetch  --session embodied_cli --name colab_l4_bg   # download artifacts & stop VM
+```
+
+## 2. Browser Notebook Setup Cell (Alternative)
 
 ```python
 from google.colab import drive

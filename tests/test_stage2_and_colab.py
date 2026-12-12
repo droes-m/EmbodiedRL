@@ -134,3 +134,40 @@ def test_token_id_repetition_loop_detector() -> None:
     chunk = list(range(700, 712))
     noisy_loop = list(range(1, 60)) + chunk + [9, 8] + chunk + [7, 6] + chunk + [5, 4] + chunk
     assert has_token_repetition_loop(noisy_loop)
+
+
+def test_colab_detach_drive_sync_and_unassign_guard(tmp_path) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "colab_remote_job.py"
+    spec = importlib.util.spec_from_file_location("colab_remote_job", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Atomic status write
+    status_file = tmp_path / "embodied_remote.status"
+    mod.write_status("RUNNING", run_name="test_run", extra="step=1", path=status_file)
+    txt = status_file.read_text(encoding="utf-8")
+    assert txt.startswith("RUNNING ") and "run=test_run" in txt and "step=1" in txt
+
+    # Drive mirroring verifies exact archive size + log copy
+    out_tar = tmp_path / "embodied_run_out.tar.gz"
+    out_tar.write_bytes(b"fake-tar-payload-12345")
+    remote_log = tmp_path / "embodied_remote.log"
+    remote_log.write_text("line1\nline2\n", encoding="utf-8")
+    drive_root = tmp_path / "drive" / "EmbodiedRL_runs"
+    drive_root.parent.mkdir(parents=True, exist_ok=True)
+
+    assert mod.sync_artifacts_to_drive(out_tar, drive_root, "test_run", log_path=remote_log)
+    assert (drive_root / "test_run" / "test_run.tar.gz").read_bytes() == b"fake-tar-payload-12345"
+    assert (drive_root / "test_run" / "test_run_remote.log").read_text(encoding="utf-8") == "line1\nline2\n"
+
+    # Missing Drive mount parent fails gracefully
+    assert not mod.sync_artifacts_to_drive(out_tar, tmp_path / "unmounted" / "runs", "test_run", log_path=remote_log)
+
+    # CU Guard: auto-unassign MUST NOT run if drive_synced=False or auto_unassign=False
+    assert not mod.maybe_auto_unassign(auto_unassign=False, drive_synced=True, delay_s=0.0)
+    assert not mod.maybe_auto_unassign(auto_unassign=True, drive_synced=False, delay_s=0.0)
+
