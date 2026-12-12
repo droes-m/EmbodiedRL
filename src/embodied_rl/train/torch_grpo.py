@@ -54,7 +54,8 @@ class TorchGRPOTrainer:
 
         model_kwargs: dict[str, Any] = {
             "trust_remote_code": True,
-            "torch_dtype": self.dtype,
+            "dtype": self.dtype,
+            "attn_implementation": "sdpa",
         }
         if cfg.load_in_4bit and self.device.type == "cuda":
             from transformers import BitsAndBytesConfig
@@ -212,8 +213,14 @@ class TorchGRPOTrainer:
 
         torch = self._torch
         self.model.eval()
+        # CRITICAL: HF transformers forces use_cache=False whenever gradient checkpointing is active,
+        # which makes decoding O(L^2) (~30-50x slower!). Disable during generate(), re-enable after.
+        if self.cfg.grad_checkpoint:
+            self.model.gradient_checkpointing_disable()
         prev_cache = getattr(self.model.config, "use_cache", False)
         self.model.config.use_cache = True
+        if hasattr(self.model, "base_model") and hasattr(self.model.base_model, "config"):
+            self.model.base_model.config.use_cache = True
         t0 = time.perf_counter()
 
         enc = self.tokenizer(
@@ -235,12 +242,17 @@ class TorchGRPOTrainer:
         else:
             gen_kwargs["do_sample"] = False
 
-        with torch.no_grad():
-            out_ids = self.model.generate(**enc, **gen_kwargs)
-
-        total_dt = time.perf_counter() - t0
-        self.model.config.use_cache = prev_cache
-        self.model.train()
+        try:
+            with torch.no_grad():
+                out_ids = self.model.generate(**enc, **gen_kwargs)
+        finally:
+            total_dt = time.perf_counter() - t0
+            self.model.config.use_cache = prev_cache
+            if hasattr(self.model, "base_model") and hasattr(self.model.base_model, "config"):
+                self.model.base_model.config.use_cache = prev_cache
+            if self.cfg.grad_checkpoint:
+                self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            self.model.train()
 
         per_sample_dt = total_dt / len(conversations)
         eos_id = int(self.tokenizer.eos_token_id or 0)
