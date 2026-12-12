@@ -50,6 +50,7 @@ Key findings from Phase 0 research:
 | **CaP-X (CaP-Gym, CaP-Bench, CaP-Agent0, CaP-RL)** (Fu et al.) | Preprint 2026 | `arXiv:2603.22435` | Standardized benchmark (Robosuite, LIBERO-PRO, BEHAVIOR) + **CaP-RL**, which post-trains `Qwen2.5-Coder-7B` with GRPO using verifiable simulator rewards. | `[Literature Result]` **Closest existing work to EmbodiedRL.** Directly validates the `LLM -> Code -> Simulator -> GRPO` loop and shows sim-to-real transfer to a Franka Panda arm. |
 | **RHO: Your Coding Agent is Secretly a Roboticist** (Elmaaroufi et al.) | Preprint 2026 | `arXiv:2606.16458` | Robotics Harness Optimization: tool-enabled coding agents iteratively search/edit multi-file robot policy repositories using simulator feedback; deployed zero-shot with no runtime LLM. | `[Literature Result]` Strongest inference-time / agentic-search baseline. Underscores why EmbodiedRL must benchmark RL against inference-time search (Best-of-N / iterative debugging). |
 | **AlphaNIST** (NVIDIA & UW) | Preprint 2026 | `arXiv:2610.13354` ([alpha-nist.github.io](https://alpha-nist.github.io/)) | Large-scale RL in Isaac Lab using **strictly binary task rewards** (no shaping, no demos, no motion primitives) solves all 20 tight-clearance tasks on NIST Assembly Task Board #1, discovering emergent contact-rich strategies. | `[Literature Result]` Strong motivation to test **pure binary rewards vs. shaped rewards** in EmbodiedRL (Phase 4 ablation) and to include **NIST-inspired contact-rich insertion/assembly tasks** (e.g., MuJoCo peg-in-hole / `assembly-nist`) in Phases 5–6. |
+| **RAX: Scaling Online Exploration for Robot Agents** (Huang, Abbeel, Ermon, Torralba, Song, Du et al.) | Preprint 2026 | `arXiv:2610.22496` ([html](https://arxiv.org/html/2610.22496v1)) | Cognitive architecture (inspired by Sutton's OaK) where a **frozen frontier coding agent** (Claude Code / Codex in Docker via MCP) explores robots online with zero teleop demos, hand-engineered action primitives, or value functions, storing learning externally in a persistent **Programs + Notes + Verified Skills** workspace. | `[Literature Result]` Strongest demonstration of **frozen-weight test-time exploration** via an embodiment-agnostic code harness (discovering emergent active perception / contact probing and safety guardrails). Sharpens EmbodiedRL's complementary thesis: internalizing physical reasoning into **small `1.7B–4B` policy weights via RLVR** for low-turn inference, while motivating structured cross-turn **probe notes** and a RAX-style exploration baseline / cold-start bridge in Phase 6. |
 
 ### 1.2 RLVR, Policy Optimization for Code Generation, and Critic-Free RL
 
@@ -66,14 +67,14 @@ Key findings from Phase 0 research:
 
 ## 2. Novelty & Positioning: What Distinguishes EmbodiedRL?
 
-Because **CaP-X / CaP-RL** (`arXiv:2603.22435`) and **RHO** (`arXiv:2606.16458`) already exist in 2026, EmbodiedRL must clearly define what it **reuses** versus what is **genuinely novel**:
+Because **CaP-X / CaP-RL** (`arXiv:2603.22435`), **RHO** (`arXiv:2606.16458`), and **RAX** (`arXiv:2610.22496`) already exist in 2026, EmbodiedRL must clearly define what it **reuses** versus what is **genuinely novel**:
 
 - **What is already established (do not claim as novel):**
   - That an LLM can generate Python robot control code (`Code as Policies`).
   - That GRPO with simulator rewards can improve a 7B coding model on manipulation benchmarks (`CaP-RL`).
-  - That multi-turn agentic search over code with simulator feedback produces strong controllers (`CaP-Agent0`, `RHO`).
+  - That multi-turn agentic search and online exploration by frozen frontier models over code + external memory (*Programs / Notes / Skills*) with simulator feedback produces strong controllers and emergent active perception (`CaP-Agent0`, `RHO`, `RAX`).
 - **What EmbodiedRL can uniquely contribute `[Hypothesis]`:**
-  1. **Low-Level Closed-Loop Control Code vs. High-Level Primitive Scripting:** CaP-X primarily composes high-level manipulation primitives (`move_to`, `grasp`). EmbodiedRL can directly test whether RL teaches small LLMs to write *closed-loop dynamical controllers* (`act(obs) -> torque/velocity`) requiring physical reasoning (PD damping, momentum, contact geometry, obstacle avoidance, phase transitions).
+  1. **Low-Level Closed-Loop Control Code & Policy Weight Internalization (vs. High-Level Primitives or Frozen-Weight Exploration):** CaP-X primarily composes high-level manipulation primitives (`move_to`, `grasp`), while RHO and RAX keep frontier LLM weights frozen and pay high test-time exploration compute via external files/skills. EmbodiedRL directly tests whether RLVR teaches small open-weight LLMs (`1.7B–4B`) to internalize *closed-loop dynamical control* (`act(obs) -> action`) inside their policy weights for fast `1–3` turn synthesis, requiring genuine physical reasoning (PD damping, momentum, contact geometry, active tactile probing, phase transitions).
   2. **Rigorous Compute-Matched Baselines for Small Models (1.5B–4B):** Comparing **RL (Dr. GRPO / RLOO)** against **Best-of-N**, **Rejection-Sampling SFT (RFT)**, and **Iterative SFT** under *equal total simulator evaluations and FLOPs*—testing whether online RL actually beats simpler offline distillation at small scale.
   3. **Controlled Physical Generalization & Embodiment Transfer:** Systematically separating in-distribution interpolation from out-of-distribution generalization (shifted mass/friction/gravity, sensor noise, unseen task combinations, new robot kinematics) and tracking **general coding retention** (e.g., HumanEval/MBPP subset) to test for catastrophic forgetting vs. transfer.
   4. **Accessible, Portable Open-Source Stack:** A minimal, reproducible codebase that runs locally on Apple Silicon (MLX + MuJoCo) for rapid scientific iteration and swaps only the trainer backend to scale to NVIDIA GPUs.
@@ -393,7 +394,8 @@ Local M5 training is sufficient for **Gates 1, 2, 3, and small-scale Gate 4 (1.7
 11. Fu, et al. (2026). *CaP-X: A Framework for Benchmarking and Improving Coding Agents for Robot Manipulation.* [arXiv:2603.22435](https://arxiv.org/abs/2603.22435)
 12. Elmaaroufi, et al. (2026). *RHO: Your Coding Agent is Secretly a Roboticist.* [arXiv:2606.16458](https://arxiv.org/abs/2606.16458)
 13. NVIDIA & University of Washington. (2026). *AlphaNIST: Emergent Assembly Skills from Binary Task Rewards.* [arXiv:2610.13354](https://arxiv.org/abs/2610.13354) / [alpha-nist.github.io](https://alpha-nist.github.io/)
-14. Apple MLX & `mlx-lm`: [github.com/ml-explore/mlx](https://github.com/ml-explore/mlx), [github.com/ml-explore/mlx-lm](https://github.com/ml-explore/mlx-lm)
-15. `inductiveML/mlxrl`: [github.com/inductiveML/mlxrl](https://github.com/inductiveML/mlxrl)
-16. Apple Containerization (`container` CLI): [github.com/apple/container](https://github.com/apple/container)
-17. DeepMind MuJoCo: [github.com/google-deepmind/mujoco](https://github.com/google-deepmind/mujoco)
+14. Huang, R., Abbeel, P., Ermon, S., Torralba, A., Song, D., Du, Y., et al. (2026). *Scaling Online Exploration for Robot Agents (RAX).* [arXiv:2610.22496](https://arxiv.org/abs/2610.22496)
+15. Apple MLX & `mlx-lm`: [github.com/ml-explore/mlx](https://github.com/ml-explore/mlx), [github.com/ml-explore/mlx-lm](https://github.com/ml-explore/mlx-lm)
+16. `inductiveML/mlxrl`: [github.com/inductiveML/mlxrl](https://github.com/inductiveML/mlxrl)
+17. Apple Containerization (`container` CLI): [github.com/apple/container](https://github.com/apple/container)
+18. DeepMind MuJoCo: [github.com/google-deepmind/mujoco](https://github.com/google-deepmind/mujoco)

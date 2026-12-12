@@ -147,7 +147,7 @@ De oplossing komt uit het **DAPO**-paper (*Soft Overlong Punishment*):
 
 ## 5. De Agent Harness: Observability Zonder Kooi
 
-Een van de belangrijkste inzichten uit recent onderzoek (*Microsoft FreeHand*, *RHO `arXiv:2606.16458`*, *CaP-X `arXiv:2603.22435`*, *SWE-agent ACI*) is de **“Crutch vs. Cage”-spanning**:
+Een van de belangrijkste inzichten uit recent onderzoek (*Microsoft FreeHand*, *RHO `arXiv:2606.16458`*, *CaP-X `arXiv:2603.22435`*, *RAX `arXiv:2610.22496`*, *SWE-agent ACI*) is de **“Crutch vs. Cage”-spanning**:
 - Als je in de prompt voorschrijft *hoe* het model de robot moet aansturen (bijv. *"gebruik PD met Kp=4"*), zet je het model in een **kooi** en onderdruk je zijn eigen leerpotentieel.
 - Maar als je een klein `1.7B–4B` model blind laat vliegen (zonder regelnummers bij fouten, zonder fysica-telemetrie of zonder specificaties van de robot), gaat het gokken en leert het niets.
 
@@ -171,6 +171,15 @@ Ons ontwerpprincipe in EmbodiedRL is daarom:
   - Zo leert het model via RL *zelf* wanneer het direct in 1 beurt kan inleveren en wanneer het eerst moet testen en bijsturen.
 - **H5 — Inline `self.debug`-telemetrie:**
   - Als een controller optioneel `self.debug = {"phase": "search", "r_mm": 4.2}` zet, drukt de evaluator die eigen interne variabelen gesanitized af **direct naast** de bijbehorende MuJoCo-fysicacheckpoints.
+
+### Positionering t.o.v. RAX (`arXiv:2610.22496`)
+Het recente paper **RAX** (*Scaling Online Exploration for Robot Agents*, oktober 2026 — Huang, Abbeel, Ermon, Torralba, Song, Du e.a.) laat een **bevroren frontier coding-agent** (Claude Code / Codex in Docker via MCP) zonder menselijke demo’s, handgecodeerde primitives of value functions online robots exploreren via een persistente externe werkruimte (**Programs + Notes + Verified Skills**). RAX toont dat een vrije code-harness emergent gedrag oplevert zoals *active perception* (fysiek aftasten bij onzekere positie) en zelfgeschreven veiligheidsgrenzen.
+
+- **Het cruciale verschil:** RAX houdt de modelgewichten **bevroren** en lost het probleem op met extern geheugen + hoog test-time rekenbudget op een groot frontier-model. **EmbodiedRL** onderzoekt de complementaire vraag: kunnen we via **RLVR / MT-GRPO** dat fysisch redeneren rechtstreeks in de gewichten van een klein open-weight model (`1.7B–4B`) trainen, zodat het in `1–3` turns snel lokaal werkt?
+- **Concrete ideeën uit RAX voor onze volgende iteratie:**
+  1. Compacte **Notes / hypothese-overdracht** tussen `# probe`-turns (`--turns 3`) zodat het model zijn eigen fysieke waarnemingen gestructureerd meeneemt.
+  2. Onze **embodiment-agnostische API-grens** streng bewaken zodra we opschalen naar nieuwe robots/taken.
+  3. Een **bevroren RAX-achtige exploratie-baseline** (en eventueel demo-vrije cold-start exploratie) toevoegen in Fase 6.
 
 ---
 
@@ -319,6 +328,7 @@ Na slechts 30 stappen on-policy Dr. GRPO op de MacBook Air M5:
 - **On-Policy RL:** Trainen op data die *zojuist* door de huidige versie van het model zelf is gegenereerd (stabieler en minder gevoelig voor afbraak van basisvaardigheden dan off-policy methoden).
 - **PagedAttention:** Geheugenbeheer in vLLM dat de KV-cache opsplitst in flexibele geheugenpagina’s (zoals virtueel geheugen in een OS), waardoor veel grotere batches tegelijk passen.
 - **PEFT:** Hugging Face-bibliotheek (*Parameter-Efficient Fine-Tuning*) die LoRA-adapters beheert op PyTorch-modellen.
+- **RAX (`arXiv:2610.22496`):** *Scaling Online Exploration for Robot Agents* (2026) — kader waarin een bevroren frontier coding-agent online robots exploreert via een externe *Programs + Notes + Verified Skills*-werkruimte zonder demo’s of primitives; sterkste referentie voor test-time exploratie naast onze RLVR-gewichtstraining.
 - **REaaS (*Robot-Environments-as-a-Service*):** Isolatieprincipe (uit het RHO-paper) waarbij de test-/debug-omgeving (`probe_seeds`) strikt gescheiden blijft van de uiteindelijke beoordelingsomgeving (`eval_seeds`).
 - **Reward Hacking:** Wanneer een RL-agent een onbedoelde maas in de beloningsfunctie uitbuit om punten te scoren zonder de echte fysieke taak op te lossen.
 - **RFT (*Rejection-Sampling Fine-Tuning*):** Eerst veel voorbeelden genereren, alleen de succesvolle bewaren, en daarop klassieke SFT draaien.
