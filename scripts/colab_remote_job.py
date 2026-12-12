@@ -85,7 +85,6 @@ def main() -> None:
         ("safetensors", "safetensors"),
         ("yaml", "pyyaml"),
         ("pytest", "pytest"),
-        ("hf_transfer", "hf_transfer"),
     ]
     if use_vllm:
         req_pkgs.append(("vllm", "vllm"))
@@ -96,7 +95,7 @@ def main() -> None:
     env = os.environ.copy()
     env["MUJOCO_GL"] = "egl"
     env["TOKENIZERS_PARALLELISM"] = "false"
-    env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    env["HF_XET_HIGH_PERFORMANCE"] = "1"
     env["PYTHONPATH"] = f"{repo / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
 
     if run_tests:
@@ -127,6 +126,8 @@ def main() -> None:
         str(runs_root),
         "--checkpoint-archive",
         str(out_tar),
+        "--live-sync-archive",
+        "/content/embodied_live_sync.tar.gz",
         "--name",
         run_name,
         "--model",

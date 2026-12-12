@@ -71,6 +71,7 @@ rm -f "$SRC_TAR" "$OUT_TAR"
 git archive --format=tar.gz -o "$SRC_TAR" HEAD
 
 DOWNLOADED=0
+SYNC_PID=""
 
 download_artifacts() {
   if [[ "$DOWNLOADED" == "1" ]]; then
@@ -85,8 +86,23 @@ download_artifacts() {
   fi
 }
 
+sync_live_dashboard() {
+  local tmp_sync="/tmp/embodied_live_sync_${SESSION}.tar.gz"
+  while true; do
+    sleep 15
+    if "$COLAB_BIN" download -s "$SESSION" /content/embodied_live_sync.tar.gz "$tmp_sync" >/dev/null 2>&1; then
+      tar -xzf "$tmp_sync" -C runs/ 2>/dev/null || true
+      rm -f "$tmp_sync"
+    fi
+  done
+}
+
 cleanup() {
   echo ""
+  if [[ -n "$SYNC_PID" ]]; then
+    kill "$SYNC_PID" 2>/dev/null || true
+    wait "$SYNC_PID" 2>/dev/null || true
+  fi
   # Rescue any periodic checkpoint tarball BEFORE releasing the VM
   download_artifacts || true
   if [[ "$KEEP_ALIVE" == "0" ]]; then
@@ -124,6 +140,10 @@ ENV_ARGS=(
 if [[ -n "${HF_TOKEN:-}" ]]; then
   ENV_ARGS+=(--env "HF_TOKEN=$HF_TOKEN")
 fi
+
+echo "=== Starting 15s live dashboard sync -> http://127.0.0.1:8768 ==="
+sync_live_dashboard &
+SYNC_PID=$!
 
 echo "=== Executing remote job on $GPU (live log: $LIVE_LOG) ==="
 "$COLAB_BIN" exec -s "$SESSION" \

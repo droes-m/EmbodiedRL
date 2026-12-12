@@ -73,6 +73,17 @@ def _write_atomic_archive(run_dir: Path, archive_path: Path) -> None:
     os.replace(tmp_path, archive_path)
 
 
+def _write_live_sync_archive(run_dir: Path, archive_path: Path) -> None:
+    """Pack only lightweight dashboard files (metrics, best_controller, eval_media GIFs) for 15s live sync."""
+    tmp_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
+    with tarfile.open(tmp_path, "w:gz") as tf:
+        for rel in ("config.yaml", "metrics.jsonl", "best_controller.json", "eval_media"):
+            p = run_dir / rel
+            if p.exists():
+                tf.add(p, arcname=f"{run_dir.name}/{rel}")
+    os.replace(tmp_path, archive_path)
+
+
 def rollout_tasks(
     trainer: PolicyBackend,
     specs: list,
@@ -339,6 +350,12 @@ def main() -> None:
         help="Optional .tar.gz path updated atomically after every eval checkpoint (for preemption-safe rescue).",
     )
     parser.add_argument(
+        "--live-sync-archive",
+        type=Path,
+        default=None,
+        help="Optional lightweight .tar.gz (metrics + best_controller + eval_media) updated every step for live local dashboard.",
+    )
+    parser.add_argument(
         "--family",
         choices=["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"],
         default=None,
@@ -487,6 +504,8 @@ def main() -> None:
             )
             + "\n"
         )
+    if args.live_sync_archive is not None:
+        _write_live_sync_archive(run_dir, args.live_sync_archive)
 
     peg_difficulty = "easy" if args.curriculum else "standard"
     peg_recent_succ: collections.deque[float] = collections.deque(maxlen=3)
@@ -685,6 +704,9 @@ def main() -> None:
 
         with metrics_path.open("a") as mf:
             mf.write(json.dumps(row) + "\n")
+
+        if args.live_sync_archive is not None:
+            _write_live_sync_archive(run_dir, args.live_sync_archive)
 
         if args.checkpoint_archive is not None and (step % args.eval_every == 0 or step == total_steps):
             _write_atomic_archive(run_dir, args.checkpoint_archive)
