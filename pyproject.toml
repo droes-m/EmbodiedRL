@@ -3,7 +3,7 @@ name = "embodied-rl"
 version = "0.1.0"
 description = "Learning Physical Intelligence through Code and Reinforcement Learning"
 readme = "RESEARCH.md"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "mujoco>=3.2.0",
     "numpy>=2.0.0",

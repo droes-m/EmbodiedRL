@@ -21,9 +21,24 @@ import tarfile
 from pathlib import Path
 
 
-def _run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
+def _run(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True) -> int:
     print(f"[remote] $ {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True, env=env)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    rc = proc.wait()
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    return rc
 
 
 def main() -> None:
@@ -32,8 +47,9 @@ def main() -> None:
     _run(["tar", "-xzf", "/content/embodied_rl_src.tar.gz", "-C", str(repo)])
     os.chdir(repo)
 
-    print("\n=== GPU Hardware ===", flush=True)
-    subprocess.run(
+    print("\n=== GPU Hardware & Python ===", flush=True)
+    print(f"Python: {sys.version}", flush=True)
+    _run(
         ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
         check=False,
     )
@@ -58,6 +74,7 @@ def main() -> None:
     env = os.environ.copy()
     env["MUJOCO_GL"] = "egl"
     env["TOKENIZERS_PARALLELISM"] = "false"
+    env["PYTHONPATH"] = f"{repo / 'src'}:{env.get('PYTHONPATH', '')}".rstrip(":")
 
     if run_tests:
         print("\n=== Verifying Linux seccomp-bpf + EGL 3D + Stage 2 Harness ===", flush=True)
