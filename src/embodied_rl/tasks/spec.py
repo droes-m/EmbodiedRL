@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 
-TaskFamily = Literal["planar_reach", "planar_push", "two_link_arm"]
+TaskFamily = Literal["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"]
 TaskSplit = Literal["train", "val", "test_id", "test_ood"]
 
 
@@ -26,6 +26,7 @@ class TaskSpec:
     success_threshold: float
     eval_seeds: tuple[int, ...]
     prompt: str
+    probe_seeds: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,15 @@ class EpisodeResult:
     final_state_hash: str = ""
     error_type: str | None = None
     error_message: str | None = None
+    speed_at_min_dist: float = 0.0
+    saturation_rate: float = 0.0
+    max_raw_action: float = 0.0
+    limit_hit_rate: float = 0.0
+    oscillation_count: int = 0
+    contact_steps: int = 0
+    peak_force_n: float = 0.0
+    task_trace: tuple[str, ...] = ()
+    debug_logs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -60,3 +70,4 @@ class EvaluationSummary:
     episodes: tuple[EpisodeResult, ...] = field(default_factory=tuple)
     error_type: str | None = None
     error_message: str | None = None
+    debug_logs: tuple[str, ...] = ()

@@ -103,6 +103,7 @@ class SandboxedControllerClient:
         load_timeout_s: float = 2.0,
         episode_timeout_s: float = 3.0,
         use_seatbelt: bool = True,
+        capture_prints: bool = False,
     ) -> None:
         self.code = code
         self.action_dim = action_dim
@@ -110,9 +111,11 @@ class SandboxedControllerClient:
         self.load_timeout_s = load_timeout_s
         self.episode_timeout_s = episode_timeout_s
         self.use_seatbelt = use_seatbelt and sys.platform == "darwin" and os.path.exists(SANDBOX_EXEC)
+        self.capture_prints = capture_prints
         self._proc: subprocess.Popen[str] | None = None
         self._profile_file: Path | None = None
         self._episode_start: float = 0.0
+        self.last_error_prints: tuple[str, ...] = ()
 
     def __enter__(self) -> SandboxedControllerClient:
         env = {
@@ -142,8 +145,12 @@ class SandboxedControllerClient:
             cwd="/tmp",
             bufsize=1,
         )
-        resp = self._rpc({"cmd": "load", "code": self.code}, timeout=self.load_timeout_s)
+        resp = self._rpc(
+            {"cmd": "load", "code": self.code, "capture_prints": self.capture_prints},
+            timeout=self.load_timeout_s,
+        )
         if not resp.get("ok"):
+            self.last_error_prints = tuple(resp.get("prints") or ())
             raise SandboxError(resp.get("error_type", "load_error"), resp.get("error", "Unknown error"))
         return self
 
@@ -212,9 +219,20 @@ class SandboxedControllerClient:
 
     def reset(self, task_info: dict) -> None:
         self._episode_start = time.monotonic()
+        self.last_error_prints = ()
         resp = self._rpc({"cmd": "reset", "task_info": task_info}, timeout=self.step_timeout_s)
         if not resp.get("ok"):
+            self.last_error_prints = tuple(resp.get("prints") or ())
             raise SandboxError(resp.get("error_type", "reset_error"), resp.get("error", "Reset failed"))
+
+    def get_prints(self) -> tuple[str, ...]:
+        if not self.capture_prints or self._proc is None or self._proc.poll() is not None:
+            return ()
+        try:
+            resp = self._rpc({"cmd": "get_prints"}, timeout=self.step_timeout_s)
+            return tuple(resp.get("prints") or ())
+        except SandboxError:
+            return ()
 
     def act(self, obs: dict) -> list[float]:
         elapsed = time.monotonic() - self._episode_start
@@ -226,6 +244,7 @@ class SandboxedControllerClient:
 
         resp = self._rpc({"cmd": "act", "obs": obs}, timeout=min(self.step_timeout_s, remaining))
         if not resp.get("ok"):
+            self.last_error_prints = tuple(resp.get("prints") or ())
             raise SandboxError(resp.get("error_type", "runtime_error"), resp.get("error", "act() failed"))
 
         action = resp.get("action")

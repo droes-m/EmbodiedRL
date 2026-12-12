@@ -24,6 +24,7 @@ from embodied_rl.eval.evaluator import (
     apply_soft_overlong_penalty,
     evaluate_controller,
     format_simulator_feedback,
+    probe_controller,
 )
 from embodied_rl.sandbox import extract_code
 from embodied_rl.tasks import generate_task
@@ -76,18 +77,31 @@ def rollout_tasks(
                 "repaired": False,
             }
         )
-        if turns >= 2 and ev1.success_rate < 1.0:
-            fb = format_simulator_feedback(ev1, spec)
-            records[idx]["feedback"] = fb
-            need_t2_indices.append(idx)
-            t2_convs.append(
-                [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": spec.prompt},
-                    {"role": "assistant", "content": s1.completion_text},
-                    {"role": "user", "content": fb},
-                ]
-            )
+        if turns >= 2:
+            # RHO-REaaS isolation: both the Turn-2 trigger AND feedback come strictly from
+            # disjoint probe_seeds (with bounded print() capture), never leaking eval_seeds.
+            if ev1.valid or ev1.error_type in ("runtime_error", "invalid_action", "timeout", "memory_limit"):
+                probe1 = probe_controller(
+                    s1.completion_text,
+                    spec,
+                    reward_mode=reward_mode,
+                    trace_points=trace_points,
+                )
+            else:
+                probe1 = ev1
+            records[idx]["probe1_eval"] = probe1
+            if probe1.success_rate < 1.0:
+                fb = format_simulator_feedback(probe1, spec)
+                records[idx]["feedback"] = fb
+                need_t2_indices.append(idx)
+                t2_convs.append(
+                    [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": spec.prompt},
+                        {"role": "assistant", "content": s1.completion_text},
+                        {"role": "user", "content": fb},
+                    ]
+                )
 
     if t2_convs:
         t2_samples = trainer.generate_chat_batch(
@@ -204,14 +218,14 @@ def main() -> None:
     parser.add_argument("--model", default="mlx-community/Qwen3-1.7B-4bit")
     parser.add_argument(
         "--family",
-        choices=["planar_reach", "planar_push", "two_link_arm"],
+        choices=["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"],
         default=None,
         help="Single task family (deprecated alias for --families).",
     )
     parser.add_argument(
         "--families",
         nargs="+",
-        choices=["planar_reach", "planar_push", "two_link_arm"],
+        choices=["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"],
         default=["planar_reach"],
         help="One or more task families for single-task or multi-task RL.",
     )

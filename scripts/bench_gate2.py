@@ -258,7 +258,7 @@ def main() -> None:
     parser.add_argument(
         "--families",
         nargs="+",
-        choices=["planar_reach", "planar_push", "two_link_arm"],
+        choices=["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"],
         default=["planar_reach", "planar_push"],
     )
     parser.add_argument("--n-tasks", type=int, default=3, help="Validation tasks per family.")

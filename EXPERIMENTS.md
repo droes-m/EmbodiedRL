@@ -107,3 +107,72 @@ Across 124 `two_link_arm` rollouts (30/124 valid, 0/124 solved, max raw reward `
   2. Tier 2a: `Arm3DReach` (4-DoF 3D arm under gravity).
   3. Tier 2b: `Arm3DPegInHole` (4-wall tight-clearance socket 2–6 mm + ±1.5 cm noisy `hole_pos_est` + `ee_force`, requiring closed-loop tactile search under **AlphaNIST binary reward**).
 - **Headless 3D-GIF Rendering on macOS:** Default `mujoco.Renderer` (`CGLPFAAccelerated`) and `mujoco.mjrf` crash without WindowServer. Verified working fallback: ~30-line **`SafeCGLContext` (`CGLPFAAllowOfflineRenderers`)** + `MjrContext`/`mjr_render`/`mjr_readPixels` → Pillow animated `.gif` (**12–100 KB**, 0 changes to dashboard, 0% impact on training CPU).
+
+---
+
+## 5. Tier 2 Implementation & Verification (4-DoF 3D Arm + Headless 3D GIFs)
+
+Implemented and verified in `src/embodied_rl/sim/envs.py`, `src/embodied_rl/tasks/generator.py`, `src/embodied_rl/tracking/render.py`, `src/embodied_rl/eval/reference_controllers.py`, and `tests/test_tier2_3d.py` (**25/25 pytest passing**):
+
+- **4-DoF 3D Robot Arm (`_BaseArm3DEnv`):** Pure-MJCF arm (`implicitfast`, `cone="elliptic"`, `gravcomp="1"`, finite-stiffness `<position>` servos, DLS-IK maintaining upright peg orientation `q2+q3+q4=0`), world-frame contact force sensing (`obs["ee_force"]` computed via `mj_contactForce` on `peg_geom`, zero in free air, >2 N upward reaction on rim hit).
+- **Tasks:**
+  - `arm3d_reach`: 3D reaching across randomized arm link lengths, link mass, and joint damping (`action_dim=3`).
+  - `arm3d_peg_in_hole` (AlphaNIST-inspired): Flat-bottom cylindrical peg (`r=1.5 cm`), 4-wall tight-clearance socket (`4–6 mm` ID, `3–5 mm` OOD), bounded XY perception noise (`12–17 mm` ID, `14–21 mm` OOD). Forces genuine closed-loop tactile search.
+- **10-Seed Verification Results (Apple M5 CPU, sandboxed Seatbelt execution):**
+
+| Task | Split | Tactile/PD Reference | Naive / Partial Baseline | Random 3D | Throughput (1-core) |
+|---|---|---|---|---|---|
+| `arm3d_reach` | `val` (ID) | **+1.856 (100%)** | +0.250 (0%) | +0.055 | 6,941 steps/s (127.8 ep/s) |
+| `arm3d_reach` | `test_ood` | **+1.858 (100%)** | +0.250 (0%) | +0.030 | 6,747 steps/s (129.8 ep/s) |
+| `arm3d_peg_in_hole` | `val` (ID) | **+1.732 (90%)** | +0.385 (0%) | +0.000 | 7,803 steps/s (103.9 ep/s) |
+| `arm3d_peg_in_hole` | `test_ood` | **+1.689 (90%)** | +0.375 (0%) | +0.005 | 9,633 steps/s (79.8 ep/s) |
+
+- **3-Tier 3D Offscreen GIF Renderer (`OffscreenMuJoCoRenderer`):**
+  1. Native `mujoco.Renderer` (`camera="iso"`, `320×240` → **0.24 s/GIF**, `234–416 KB`).
+  2. Automatic macOS headless fallback (`_SafeCGLContext` with `CGLPFAAllowOfflineRenderers`, no `CGLPFAAccelerated`).
+  3. Zero-OpenGL 2D PIL emergency fallback.
+
+---
+
+## 6. Agent Harness Research & Staged Upgrade Roadmap (Subagent 5)
+
+Synthesized recent embodied/coding-agent harness literature (**Microsoft FreeHand**, **RHO `arXiv:2606.16458`**, **CaP-X / CaP-RL `arXiv:2603.22435`**, **SWE-agent ACI**, **Eureka / Voyager / RL-GPT**, **SkyRL / ToolRL / Prime `verifiers` / Meta-Harness**) and audited EmbodiedRL's current harness.
+
+### Core Design Principle
+> **"Minimal Prescription, Maximum Observability, Graduated Freedom."**
+- Never prescribe *how* to solve the control law (cage); maximize factual physical observability and give the agent clean, bounded self-debugging affordances matched to model scale (crutch → freedom).
+
+### Five Bottlenecks Audited in Current Harness
+1. **Missing static "Robot & Physics Datasheet":** Static conventions (gravity, workspace/joint bounds, actuator scales, `stable_speed_limit` in `task_info`, `obs["step"]` vs consecutive hold counter) were partially omitted.
+2. **Lossy Turn-1→2 feedback:** Averaging across seeds hides bimodal failures; `planar_push` trace omitted pusher-puck distance/contact; `two_link_arm` omitted joint angles/limits; `evaluator.py` silently clipped actions without reporting saturation `%` or `max |raw_u|`.
+3. **Self-inflicted debugging cages:** `worker.py` silently discards `print()` and strips line numbers / offending source lines from runtime tracebacks.
+4. **Seed-overfitting loophole (REaaS violation):** Turn-1 feedback currently runs on the **exact same `eval_seeds`** used to grade Turn 2. Must split disjoint `probe_seeds` (feedback/debug only) vs. held-out `eval_seeds` (reward/grading only, fresh sandbox worker).
+5. **Scaling friction (>100 LOC 3D controllers):** Full rewrites on Turn 2 risk regressions on longer 3D contact/search controllers.
+
+### Staged Harness Roadmap (A/B Verified)
+- **Stage 1 (Implemented & Verified, 29/29 pytest):**
+  - **H1:** Compact ~60-tok static Robot Datasheet + `stable_speed_limit` in `task_info` + `<controller>` line-numbered tracebacks with offending code line (host paths stripped).
+  - **H2:** Physics-agnostic failure telemetry (per-seed one-liner, raw action `sat%` & `max_raw_u`, joint/wall `limit_hit%`, `min_dist` + `speed@min_dist`, oscillation count, task-aware worst-seed checkpoints).
+  - **H3:** Disjoint `probe_seeds` vs. `eval_seeds` split (RHO-REaaS isolation: both Turn-2 trigger and feedback use strictly `probe_seeds`) + bounded `print()` capture (max 6 lines / 320 chars, first/mid/last reservoir, sanitized against chat-template tokens, active on `probe_seeds` only).
+- **Stage 2 (Colab Pro 4B–8B, Tier 2):**
+  - **H4:** Agent-chosen `# probe` vs. `# submit` loop (up to 3–4 turns) + FreeHand budget meter, trained end-to-end with turn-decoupled MT-GRPO.
+  - **H5:** Optional `self.debug` checkpoint dict aligned with MuJoCo contact timestamps (`first_contact_step`, `peak_force_N`, `z_depth`).
+  - **H6:** Linter-guarded `SEARCH/REPLACE` patching for >100 LOC controllers + self-authored skill buffer (Phase 6).
+
+---
+
+## 7. Gate 2 Zero-Shot Calibration on Tier 2 3D Arm (`runs/gate2_20261212_172459`)
+
+Single-turn zero-shot (`max_tokens=1536`, `2 val tasks × (1 greedy + 4 sampled)`, `enable_thinking=False`) with Stage 1 Harness:
+
+| Model | Task | Greedy Valid (Reward) | Sampled Valid | Sampled Success | `pass@4` | `max_r` | Within-Prompt Std | Speed / Peak RAM |
+|---|---|---|---|---|---|---|---|---|
+| `Qwen3-1.7B-4bit` | `arm3d_reach` | **2/2** (`+0.152`, `+0.126`) | 0.0% | 0.0% | 0.0% | -1.000 | 0.000 | 85.8 tok/s / 1.56 GB |
+| `Qwen3-1.7B-4bit` | `arm3d_peg_in_hole` | **2/2** (`+0.056`, `+0.061`) | 25.0% | 0.0% | 0.0% | +0.003 | 0.250 | 85.8 tok/s / 1.56 GB |
+| `Qwen3-4B-4bit` | `arm3d_reach` | 0/2 (`@dataclass` bug) | **50.0%** | **12.5%** | **50.0%** | **+1.879** | **0.733** | 37.6 tok/s / 2.80 GB |
+| `Qwen3-4B-4bit` | `arm3d_peg_in_hole` | 0/2 (`np.hypot` 3-arg bug) | 12.5% | 0.0% | 0.0% | +0.030 | 0.223 | 37.6 tok/s / 2.80 GB |
+
+### Key Diagnostic Findings
+1. **`Qwen3-4B-4bit` already passes Gate 2 on 3D `arm3d_reach` zero-shot** (`pass@4 = 50%`, `max_r = +1.879`, `var_prompts = 100%`, `std = 0.733`) — strong immediate GRPO learning signal!
+2. **Root cause of ~40% of zero-shot crashes (12/36):** Mentioning `dataclasses` in the prompt without stating `Controller()` takes no `__init__` args caused both 1.7B and 4B to decorate `Controller` with `@dataclass` and require constructor args (`TypeError: Controller.__init__() missing N required positional arguments`) or use mutable `np.ndarray` defaults. Fixed immediately in `generator.py` Required Interface.
+3. **H1 line-numbered tracebacks immediately paid off:** Every `Qwen3-4B-4bit` error on `arm3d_peg_in_hole` was a trivial 1-line runtime bug (`KeyError: 'force_threshold'`, `np.hypot(dx, dy, dz)` 3-arg TypeError, missing attr) pinpointed to exact line & source snippet — ideal fuel for 2-turn MT-GRPO (`--turns 2`).

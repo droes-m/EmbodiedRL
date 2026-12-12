@@ -292,12 +292,12 @@ def test_multiturn_simulator_feedback_formatter() -> None:
     partial_eval = evaluate_controller(PARTIAL_ARM_CODE, spec, trace_points=6)
     assert len(partial_eval.episodes[0].trace) == 6
     fb_partial = format_simulator_feedback(partial_eval, spec)
-    assert "Mean distance to target" in fb_partial and "hold steps" in fb_partial
-    assert "Sample trajectory (min_dist=" in fb_partial and "->" in fb_partial
+    assert "Seeds:" in fb_partial and "Actuator & limits:" in fb_partial
+    assert "Worst-seed trajectory:" in fb_partial and "->" in fb_partial
 
     no_trace = evaluate_controller(PARTIAL_ARM_CODE, spec, trace_points=0)
     assert no_trace.episodes[0].trace == ()
-    assert "Sample trajectory" not in format_simulator_feedback(no_trace, spec)
+    assert "Worst-seed trajectory:" not in format_simulator_feedback(no_trace, spec)
 
     ref_eval = evaluate_controller(REFERENCE_ARM_CODE, spec)
     fb_ref = format_simulator_feedback(ref_eval, spec)

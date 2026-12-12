@@ -6,6 +6,7 @@ from embodied_rl.eval.evaluator import (
     compute_episode_reward,
     evaluate_controller,
     format_simulator_feedback,
+    probe_controller,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "compute_episode_reward",
     "evaluate_controller",
     "format_simulator_feedback",
+    "probe_controller",
 ]

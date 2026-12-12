@@ -66,7 +66,7 @@ DASHBOARD_HTML = """<!doctype html>
 <section class="charts" id="charts"></section>
 
 <section class="card" style="margin-bottom:18px;">
-  <h2><span>Checkpoint Eval Rollouts (2D Top-Down GIFs)</span><span id="gifCount"></span></h2>
+  <h2><span>Checkpoint Eval Rollouts (2D / 3D GIFs)</span><span id="gifCount"></span></h2>
   <div class="media-grid" id="mediaGrid"></div>
 </section>
 
