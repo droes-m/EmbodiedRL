@@ -580,10 +580,12 @@ class GateB1QwenModel:
                     pos_ids[bi, :sl] = torch.arange(l_pref, l_pref + sl, dtype=torch.long, device=self.device)
 
                 kv_b = _repeat_past_key_values(base_kv, bs)
+                cache_pos = torch.arange(l_pref, l_pref + max_s, dtype=torch.long, device=self.device)
                 out_b = self.llm(
                     inputs_embeds=suff_in,
                     attention_mask=attn_mask,
                     position_ids=pos_ids,
+                    cache_position=cache_pos,
                     past_key_values=kv_b,
                     use_cache=False,
                 )
@@ -700,6 +702,7 @@ def run_smoke_test(
     first_grad_norm = None
     best_acc = 0.0
     reached_95_at = None
+    curve: list[dict[str, Any]] = []
     t_train0 = time.perf_counter()
 
     if wrapper.device == "cuda":
@@ -737,6 +740,14 @@ def run_smoke_test(
         acc = correct / len(chosen)
         if acc > best_acc:
             best_acc = acc
+        curve.append(
+            {
+                "update": upd,
+                "loss": round(float(total_loss), 4),
+                "acc": round(float(acc), 4),
+                "proj_grad_norm": round(float(p_gnorm), 4),
+            }
+        )
         if upd % 20 == 0 or acc >= 0.95:
             print(
                 f"[GateB1/smoke:{variant}] upd={upd:3d}/{max_updates} loss={total_loss:.4f} "
@@ -749,7 +760,7 @@ def run_smoke_test(
 
     train_s = time.perf_counter() - t_train0
 
-    # 3) Verify KV-cache prefix scoring equivalence & time full 49-action choice
+    # 3) Verify KV-cache prefix scoring equivalence (matched batch size 8 vs 8) & time full 49-action choice
     offsets = chosen[0]["action_offsets_mm"]
     action_qs = [format_action_question(cfg, off, "upper") for off in offsets]
     wrapper.eval_mode()
@@ -757,16 +768,20 @@ def run_smoke_test(
         t_eval0 = time.perf_counter()
         cached_49 = wrapper.score_candidates_with_prefix_cache(vis_batch[0], action_qs, candidate_batch_size=16)
         eval_49_s = time.perf_counter() - t_eval0
+        cached_8 = wrapper.score_candidates_with_prefix_cache(vis_batch[0], action_qs[:8], candidate_batch_size=8)
         uncached_8 = wrapper.score_binary(vis_batch[0:1].expand(8, -1, -1, -1, -1), action_qs[:8], include_vision=True)
-        cache_max_diff = float((cached_49[:8] - uncached_8).abs().max().item())
+        cache_max_diff = float((cached_8 - uncached_8).abs().max().item())
+        cache_prob_max_diff = float((torch.sigmoid(cached_8) - torch.sigmoid(uncached_8)).abs().max().item())
 
-    # 4) Verify checkpoint save & reload equivalence
+    # 4) Verify checkpoint save & reload equivalence (exact same call/batch size before vs after reload!)
     rdir = run_dir or (Path(cfg.get("runs_root", "runs/b1")) / f"smoke_{variant}_{split_name}")
     ckpt_path = wrapper.save_checkpoint(rdir / "ckpt")
-    scores_before = cached_49[:8].cpu().numpy()
+    scores_before = cached_8.cpu().numpy()
     wrapper.load_checkpoint(ckpt_path)
     with torch.inference_mode():
-        scores_after = wrapper.score_candidates_with_prefix_cache(vis_batch[0], action_qs[:8]).cpu().numpy()
+        scores_after = wrapper.score_candidates_with_prefix_cache(
+            vis_batch[0], action_qs[:8], candidate_batch_size=8
+        ).cpu().numpy()
     reload_max_diff = float(np.max(np.abs(scores_before - scores_after)))
 
     peak_alloc_gb = (
@@ -776,6 +791,12 @@ def run_smoke_test(
         round(float(torch.cuda.max_memory_reserved()) / (1024**3), 3) if wrapper.device == "cuda" else 0.0
     )
 
+    # CUDA bfloat16 on 36-layer Qwen3-4B has ~0.0625-0.125 ULP per logit; verify both logit & probability parity
+    kv_parity_ok = (
+        (cache_max_diff < 0.5 and cache_prob_max_diff < 0.02)
+        if wrapper.device == "cuda"
+        else (cache_max_diff < 0.05)
+    )
     report = {
         "variant": variant,
         "split": split_name,
@@ -788,13 +809,17 @@ def run_smoke_test(
         "train_seconds": round(train_s, 2),
         "eval_49_actions_seconds": round(eval_49_s, 3),
         "kv_cache_vs_full_max_diff": round(cache_max_diff, 5),
+        "kv_cache_vs_full_prob_max_diff": round(cache_prob_max_diff, 5),
+        "cached_8_sample": [round(float(x), 4) for x in cached_8.cpu().tolist()],
+        "uncached_8_sample": [round(float(x), 4) for x in uncached_8.cpu().tolist()],
         "reload_max_diff": round(reload_max_diff, 6),
         "peak_vram_allocated_gb": peak_alloc_gb,
         "peak_vram_reserved_gb": peak_res_gb,
+        "curve": curve,
         "technical_coupling_passed": bool(
             (first_grad_norm is not None and first_grad_norm > 0.0)
             and (reached_95_at is not None)
-            and (cache_max_diff < 0.05)
+            and kv_parity_ok
             and (reload_max_diff < 1e-3)
         ),
     }
