@@ -62,12 +62,13 @@ download_reports() {
   fi
   echo "=== Downloading Gate B1 reports -> $OUT_DIR/ ==="
   if "$COLAB_BIN" download -s "$SESSION" /content/b1_smoke_reports.tar.gz "$OUT_TAR"; then
-    tar -xzf "$OUT_TAR" -C "$OUT_DIR"
+    tar -xzf "$OUT_TAR" -C "$OUT_DIR" || return 1
     rm -f "$OUT_TAR"
     REPORTS_DOWNLOADED="1"
     echo "Extracted reports into $OUT_DIR/b1_smoke_reports/"
   else
-    echo "[WARN] Could not download /content/b1_smoke_reports.tar.gz (job may have failed before packing)." >&2
+    echo "[ERROR] Failed to retrieve Gate B1 reports." >&2
+    return 1
   fi
 }
 
@@ -112,7 +113,7 @@ COPYFILE_DISABLE=1 tar -czf "$TARBALL" \
   --exclude="data" \
   --exclude="*.pyc" \
   --exclude="*.safetensors" \
-  pyproject.toml configs scripts src tests
+  pyproject.toml RESEARCH.md configs scripts src tests
 
 echo "=== Provisioning Colab $GPU (session=$SESSION, tests=$RUN_TESTS, smoke=$RUN_SMOKE, max_runtime=${MAX_RUNTIME_S}s) ==="
 PROV_OK=0
@@ -143,9 +144,7 @@ ENV_ARGS=(
   --env "B1_PROBE_MODES=$PROBE_MODES"
   --env "B1_MAX_RUNTIME_S=$MAX_RUNTIME_S"
 )
-if [[ -n "${HF_TOKEN:-}" ]]; then
-  ENV_ARGS+=(--env "HF_TOKEN=$HF_TOKEN")
-fi
+# The CLI stores --env values in its history. Never include credentials here.
 
 # Add 60s buffer to outer CLI timeout so inner Python runtime guard packs reports cleanly first
 EXEC_TIMEOUT=$((MAX_RUNTIME_S + 60))

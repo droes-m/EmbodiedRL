@@ -50,6 +50,7 @@ if cmd == "upload":
         entry["tar_members_sample"] = tf.getnames()[:30]
         entry["has_job_script"] = "scripts/colab_b1_smoke_job.py" in tf.getnames()
         entry["has_config"] = "configs/gate_b1.yaml" in tf.getnames()
+        entry["has_readme"] = "RESEARCH.md" in tf.getnames()
 
 with log_p.open("a", encoding="utf-8") as f:
     f.write(json.dumps(entry) + "\\n")
@@ -90,7 +91,8 @@ sys.exit(2)
     return mock_bin, log_path
 
 
-def test_b1_colab_runner_mock_success_flow(tmp_path) -> None:
+def test_b1_colab_runner_mock_success_flow(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HF_TOKEN", "fake-test-value")
     mock_bin, log_path = _make_mock_colab(tmp_path, fail_exec=False, fail_stop=False)
     out_dir = tmp_path / "b1_out"
     proc = subprocess.run(
@@ -119,11 +121,16 @@ def test_b1_colab_runner_mock_success_flow(tmp_path) -> None:
     # Verify exact google-colab-cli 0.8.1 flag shapes
     assert calls[0]["args"] == ["new", "-s", "test_b1_ok", "--gpu", "L4"]
     assert calls[1]["has_job_script"] is True and calls[1]["has_config"] is True
+    assert calls[1]["has_readme"] is True
     exec_args = calls[2]["args"]
     assert "-s" in exec_args and "test_b1_ok" in exec_args
     assert "--timeout" in exec_args and "660" in exec_args
     assert "-f" in exec_args and "scripts/colab_b1_smoke_job.py" in exec_args
     assert "B1_RUN_SMOKE=0" in exec_args
+    assert not any(a.startswith("HF_TOKEN=") for a in exec_args)
+    # Colab CLI 0.8.1 prepends environment assignments to the remote Python source.
+    job = REPO_ROOT / "scripts" / "colab_b1_smoke_job.py"
+    compile("import os\nos.environ['B1_RUN_SMOKE'] = '0'\n" + job.read_text(), str(job), "exec")
     assert any("reverse_frames" in a for a in exec_args)
     assert calls[4]["args"] == ["stop", "-s", "test_b1_ok"]
     assert (out_dir / "b1_smoke_reports" / "status.json").exists()
@@ -180,3 +187,27 @@ def test_b1_colab_runner_mock_stop_failure_is_loud(tmp_path) -> None:
     assert "CU GUARD ERROR" in proc.stderr
     calls = [json.loads(ln) for ln in log_path.read_text().splitlines() if ln.strip()]
     assert [c["cmd"] for c in calls].count("stop") == 2
+
+
+def test_b1_failed_report_download_still_stops_and_fails(tmp_path) -> None:
+    mock_bin, log_path = _make_mock_colab(tmp_path)
+    (tmp_path / "fake_reports.tar.gz").unlink()
+    proc = subprocess.run(
+        [
+            "bash",
+            str(RUNNER_SH),
+            "--probe-only",
+            "--session",
+            "test_b1_no_reports",
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--colab-bin",
+            str(mock_bin),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    calls = [json.loads(line)["cmd"] for line in log_path.read_text().splitlines()]
+    assert proc.returncode != 0
+    assert "download" in calls and "stop" in calls

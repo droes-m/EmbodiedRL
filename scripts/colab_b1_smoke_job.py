@@ -11,8 +11,6 @@ Always writes `status.json` and packs `/content/b1_smoke_reports.tar.gz` in a `f
 the local launcher rescues error diagnostics even if a stage fails or hits the hard runtime cap.
 """
 
-from __future__ import annotations
-
 import json
 import os
 from pathlib import Path
