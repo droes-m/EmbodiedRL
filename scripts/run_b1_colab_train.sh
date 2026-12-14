@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # Google Colab Pro L4 runner for Gate B1 Week 3 (`encode_benchmark`, `train`, `eval_semantic`).
 #
-# Safety & reproducibility guarantees (verified against google-colab-cli 0.8.1):
-#   - Uses `colab drivemount -s <session> /content/drive` BEFORE `colab exec` when `--drive-cache` is set.
-#   - Clean repo tarball including `RESEARCH.md`, zero credentials in `--env`.
-#   - Hard wall-clock runtime cap (`--max-runtime`), live streamed subprocess output, report rescue, loud stop check (exit 99).
-#   - Validates numeric CU balance before appending spend into `runs/b1/cu_ledger.jsonl`.
+# Supports BOTH interactive foreground runs AND lid-closed `--detach` runs!
+# When `--detach` + `--drive-cache` are set:
+#   - Mounts Google Drive via `colab drivemount`, starts `colab_b1_train_job.py` in a detached background
+#     session on Colab, and exits locally so you can safely close your laptop lid!
+#   - Automatically mirrors checkpoints + reports to Google Drive and calls `runtime.unassign()` when done (0 idle CUs).
 #
 # Usage:
-#   # Phase 3B (Encode persistent cache + CUDA-synced 20-update & 50-history throughput benchmark):
-#   caffeinate -i ./scripts/run_b1_colab_train.sh --phase encode_benchmark --drive-cache /content/drive/MyDrive/EmbodiedRL_B1 --max-runtime 2400
+#   # Lid-closed detached training run (safe to close laptop lid right after launch!):
+#   ./scripts/run_b1_colab_train.sh --detach --phase train --variant b1.1 --n-pairs 250 --seed 101 \
+#     --drive-cache /content/drive/MyDrive/EmbodiedRL_B1 --max-runtime 3600
 #
-#   # Phase 3C Pilot (500 histories = 250 pairs, seed 101):
-#   caffeinate -i ./scripts/run_b1_colab_train.sh --phase train --variant b1.1 --n-pairs 250 --seed 101 --drive-cache /content/drive/MyDrive/EmbodiedRL_B1 --max-runtime 2400
+#   # Check progress / tail logs / fetch reports anytime later:
+#   ./scripts/run_b1_colab_train.sh --status --session embodied_b1_w3
+#   ./scripts/run_b1_colab_train.sh --tail --session embodied_b1_w3
+#   ./scripts/run_b1_colab_train.sh --fetch --session embodied_b1_w3 --out-dir runs/b1/week3
 
 set -euo pipefail
 
@@ -33,6 +36,9 @@ COLAB_BIN="${COLAB_BIN:-colab}"
 OUT_DIR="runs/b1/week3"
 CU_PHASE="week3"
 CU_LEDGER_FILE="${CU_LEDGER_FILE:-runs/b1/cu_ledger.jsonl}"
+DETACH="0"
+AUTO_STOP="1"
+MODE="run"  # run | status | tail | fetch
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -52,14 +58,14 @@ while [[ $# -gt 0 ]]; do
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --cu-phase) CU_PHASE="$2"; shift 2 ;;
     --colab-bin) COLAB_BIN="$2"; shift 2 ;;
+    --detach) DETACH="1"; shift ;;
+    --no-auto-stop) AUTO_STOP="0"; shift ;;
+    --status) MODE="status"; shift ;;
+    --tail) MODE="tail"; shift ;;
+    --fetch) MODE="fetch"; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
-
-case "$PHASE" in
-  encode_benchmark|train|eval_semantic) ;;
-  *) echo "Invalid --phase '$PHASE' (expected: encode_benchmark, train, eval_semantic)" >&2; exit 1 ;;
-esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -68,6 +74,67 @@ if ! command -v "$COLAB_BIN" >/dev/null 2>&1; then
   echo "Error: '$COLAB_BIN' CLI not found." >&2
   exit 1
 fi
+
+# ── Detached inspection / fetch helpers (use `colab download`, avoiding kernel websocket contention) ──
+if [[ "$MODE" == "status" ]]; then
+  echo "=== Colab Session '$SESSION' Status ==="
+  "$COLAB_BIN" status -s "$SESSION" || true
+  TMP_ST="/tmp/b1_status_${SESSION}_$$.txt"
+  TMP_PID="/tmp/b1_pid_${SESSION}_$$.txt"
+  TMP_LOG="/tmp/b1_log_${SESSION}_$$.log"
+  if "$COLAB_BIN" download -s "$SESSION" /content/b1_train_remote.status "$TMP_ST" >/dev/null 2>&1; then
+    echo "Remote status: $(cat "$TMP_ST")"
+    rm -f "$TMP_ST"
+  else
+    echo "Remote status: (not available — session may already have auto-unassigned after Drive sync)"
+  fi
+  if "$COLAB_BIN" download -s "$SESSION" /content/b1_train_remote.pid "$TMP_PID" >/dev/null 2>&1; then
+    echo "Remote pid: $(cat "$TMP_PID")"
+    rm -f "$TMP_PID"
+  fi
+  if "$COLAB_BIN" download -s "$SESSION" /content/b1_train_remote.log "$TMP_LOG" >/dev/null 2>&1; then
+    echo "--- Last 25 lines (/content/b1_train_remote.log) ---"
+    tail -n 25 "$TMP_LOG"
+    rm -f "$TMP_LOG"
+  fi
+  "$COLAB_BIN" usage || true
+  exit 0
+fi
+
+if [[ "$MODE" == "tail" ]]; then
+  TMP_LOG="/tmp/b1_tail_${SESSION}_$$.log"
+  if "$COLAB_BIN" download -s "$SESSION" /content/b1_train_remote.log "$TMP_LOG" >/dev/null 2>&1; then
+    tail -n 60 "$TMP_LOG"
+    rm -f "$TMP_LOG"
+  else
+    echo "No remote log available on session '$SESSION' (check Google Drive if already finished)."
+  fi
+  exit 0
+fi
+
+if [[ "$MODE" == "fetch" ]]; then
+  FETCH_DIR="${OUT_DIR}/fetched_${SESSION}"
+  mkdir -p "$FETCH_DIR"
+  OUT_TAR="/tmp/b1_fetch_${SESSION}_$$.tar.gz"
+  if "$COLAB_BIN" download -s "$SESSION" /content/b1_train_reports.tar.gz "$OUT_TAR"; then
+    tar -xzf "$OUT_TAR" -C "$FETCH_DIR"
+    rm -f "$OUT_TAR"
+    echo "Extracted reports into $FETCH_DIR/b1_train_reports/"
+  else
+    echo "[WARN] Could not download /content/b1_train_reports.tar.gz (if --drive-cache was used, check Google Drive)." >&2
+  fi
+  if [[ "$AUTO_STOP" == "1" ]]; then
+    echo "[CU Guard] Stopping Colab session '$SESSION'..."
+    "$COLAB_BIN" stop -s "$SESSION" || true
+  fi
+  "$COLAB_BIN" usage || true
+  exit 0
+fi
+
+case "$PHASE" in
+  encode_benchmark|train|eval_semantic) ;;
+  *) echo "Invalid --phase '$PHASE' (expected: encode_benchmark, train, eval_semantic)" >&2; exit 1 ;;
+esac
 
 RUN_NAME="${VARIANT}_${CLIP_MODE}_p${N_PAIRS}_s${SEED}"
 RUN_OUT_DIR="${OUT_DIR}/${PHASE}_${RUN_NAME}"
@@ -78,6 +145,7 @@ LOG_FILE="${RUN_OUT_DIR}/colab_b1_train.log"
 OUT_TAR="/tmp/b1_train_reports_${SESSION}_$$.tar.gz"
 SESSION_ACTIVE="0"
 REPORTS_DOWNLOADED="0"
+DETACH_LAUNCHED="0"
 
 _read_cu_balance() {
   local val
@@ -110,6 +178,10 @@ cleanup() {
   local orig_rc=$?
   set +e
   rm -f "$TARBALL" "$OUT_TAR"
+  if [[ "$DETACH" == "1" && "$DETACH_LAUNCHED" == "1" ]]; then
+    # Remote worker is confirmed alive in background; intentionally leave VM running!
+    exit "$orig_rc"
+  fi
   if [[ "$SESSION_ACTIVE" == "1" ]]; then
     download_reports
     echo ""
@@ -161,7 +233,7 @@ COPYFILE_DISABLE=1 tar -czf "$TARBALL" \
   --exclude="*.safetensors" \
   pyproject.toml RESEARCH.md configs scripts src tests
 
-echo "=== Provisioning Colab $GPU (session=$SESSION, phase=$PHASE, variant=$VARIANT, n_pairs=$N_PAIRS, max_runtime=${MAX_RUNTIME_S}s) ==="
+echo "=== Provisioning Colab $GPU (session=$SESSION, phase=$PHASE, variant=$VARIANT, n_pairs=$N_PAIRS, detach=$DETACH, max_runtime=${MAX_RUNTIME_S}s) ==="
 PROV_OK=0
 for attempt in 1 2 3 4 5; do
   if "$COLAB_BIN" new -s "$SESSION" --gpu "$GPU"; then
@@ -188,6 +260,11 @@ fi
 echo "=== Uploading repo archive ($(du -h "$TARBALL" | awk '{print $1}')) ==="
 "$COLAB_BIN" upload -s "$SESSION" "$TARBALL" /content/embodied_rl_src.tar.gz
 
+ENABLE_AUTO_UNASSIGN="0"
+if [[ "$DETACH" == "1" && -n "$DRIVE_CACHE" && "$AUTO_STOP" == "1" ]]; then
+  ENABLE_AUTO_UNASSIGN="1"
+fi
+
 ENV_ARGS=(
   --env "B1_PHASE=$PHASE"
   --env "B1_VARIANT=$VARIANT"
@@ -201,9 +278,55 @@ ENV_ARGS=(
   --env "B1_DRIVE_CACHE_DIR=$DRIVE_CACHE"
   --env "B1_RUN_NAME=$RUN_NAME"
   --env "B1_MAX_RUNTIME_S=$MAX_RUNTIME_S"
+  --env "B1_AUTO_UNASSIGN=$ENABLE_AUTO_UNASSIGN"
 )
 
-# `colab exec --timeout` is an idle timeout; live Popen streaming keeps iopub active continuously
+if [[ "$DETACH" == "1" ]]; then
+  echo "=== Launching DETACHED Gate B1 Week 3 job on $GPU (session=$SESSION) ==="
+  LAUNCH_OK=0
+  for launch_attempt in 1 2; do
+    : > "$LOG_FILE"
+    set +e
+    "$COLAB_BIN" exec -s "$SESSION" \
+      --timeout 120 \
+      "${ENV_ARGS[@]}" \
+      -f scripts/colab_b1_detach_launcher.py 2>&1 | tee "$LOG_FILE"
+    LAUNCH_RC="${PIPESTATUS[0]}"
+    set -e
+    if [[ "$LAUNCH_RC" -eq 0 ]]; then
+      LAUNCH_OK=1
+      break
+    fi
+    if [[ "$launch_attempt" -eq 1 ]] && { [[ ! -s "$LOG_FILE" ]] || { grep -q "Connection was lost" "$LOG_FILE" && ! grep -q "\[detach-b1\]" "$LOG_FILE"; }; }; then
+      echo "[Retry] Initial colab exec handshake dropped before detached worker started; retrying once in 6s..." >&2
+      sleep 6
+      continue
+    fi
+    exit "$LAUNCH_RC"
+  done
+  if [[ "$LAUNCH_OK" != "1" ]]; then
+    exit 1
+  fi
+  DETACH_LAUNCHED="1"
+  echo ""
+  echo "=================================================================="
+  echo "Detached Gate B1 job is RUNNING on Colab $GPU (session='$SESSION')."
+  echo "You can safely close your laptop lid now!"
+  if [[ "$ENABLE_AUTO_UNASSIGN" == "1" ]]; then
+    echo "Google Drive sync: $DRIVE_CACHE/runs_b1/$RUN_NAME/"
+    echo "Auto-shutdown: ENABLED (VM self-terminates after verified Drive sync -> 0 idle CUs)."
+  else
+    echo "Reminder: No Drive auto-shutdown active; fetch & stop when done:"
+    echo "  ./scripts/run_b1_colab_train.sh --fetch --session $SESSION"
+  fi
+  echo "Check anytime:"
+  echo "  ./scripts/run_b1_colab_train.sh --status --session $SESSION"
+  echo "  ./scripts/run_b1_colab_train.sh --tail --session $SESSION"
+  echo "=================================================================="
+  exit 0
+fi
+
+# Foreground mode: live Popen streaming keeps iopub active continuously
 EXEC_TIMEOUT=$((MAX_RUNTIME_S + 120))
 echo "=== Executing Gate B1 Week 3 job on $GPU (timeout=${EXEC_TIMEOUT}s, log: $LOG_FILE) ==="
 

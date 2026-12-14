@@ -354,9 +354,50 @@ sys.exit(0)
     up_call = next(c for c in calls if c["cmd"] == "upload")
     assert up_call["has_train_job"] is True and up_call["has_readme"] is True
     assert "stop" in cmds
-    # Verify colab_b1_train_job.py compiles cleanly with Colab CLI env prelude
-    job = repo_root / "scripts" / "colab_b1_train_job.py"
-    compile("import os\nos.environ['B1_PHASE'] = 'train'\n" + job.read_text(), str(job), "exec")
+    # Verify colab_b1_train_job.py & colab_b1_detach_launcher.py compile cleanly with Colab CLI env prelude
+    for rel_j in ("scripts/colab_b1_train_job.py", "scripts/colab_b1_detach_launcher.py"):
+        job = repo_root / rel_j
+        compile("import os\nos.environ['B1_PHASE'] = 'train'\n" + job.read_text(), str(job), "exec")
+
+    # Verify lid-closed --detach mode: calls drivemount + detach launcher, enables B1_AUTO_UNASSIGN=1, does NOT stop VM!
+    log_det = tmp_path / "mock_detach.jsonl"
+    mock_det = tmp_path / "mock_colab_det"
+    mock_det.write_text(
+        mock_bin.read_text(encoding="utf-8").replace(repr(str(log_p)), repr(str(log_det))),
+        encoding="utf-8",
+    )
+    mock_det.chmod(mock_det.stat().st_mode | stat.S_IEXEC)
+    p_det = subprocess.run(
+        [
+            "bash",
+            str(runner_sh),
+            "--detach",
+            "--phase",
+            "train",
+            "--variant",
+            "b1.1",
+            "--n-pairs",
+            "250",
+            "--drive-cache",
+            "/content/drive/MyDrive/EmbodiedRL_B1",
+            "--out-dir",
+            str(tmp_path / "w3_det"),
+            "--colab-bin",
+            str(mock_det),
+        ],
+        cwd=repo_root,
+        env=env_sub,
+        capture_output=True,
+        text=True,
+    )
+    assert p_det.returncode == 0, f"stderr={p_det.stderr}\nstdout={p_det.stdout}"
+    det_calls = [json.loads(ln) for ln in log_det.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    det_cmds = [c["cmd"] for c in det_calls]
+    assert "drivemount" in det_cmds and "exec" in det_cmds
+    assert "stop" not in det_cmds
+    exec_call = next(c for c in det_calls if c["cmd"] == "exec")
+    assert "scripts/colab_b1_detach_launcher.py" in exec_call["args"]
+    assert "B1_AUTO_UNASSIGN=1" in exec_call["args"]
 
 
 def test_b1_torch_unified_101_kv_cache_and_eval_parity(tmp_path: Path) -> None:

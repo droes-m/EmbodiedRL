@@ -23,6 +23,42 @@ import traceback
 
 
 VALID_PHASES = ("encode_benchmark", "train", "eval_semantic")
+REMOTE_STATUS_PATH = Path("/content/b1_train_remote.status")
+REMOTE_LOG_PATH = Path("/content/b1_train_remote.log")
+
+
+def _write_remote_status(state: str, *, run_name: str, extra: str = "") -> None:
+    line = f"{state} pid={os.getpid()} run={run_name}"
+    if extra:
+        line = f"{line} {extra}"
+    try:
+        tmp = REMOTE_STATUS_PATH.with_suffix(".status.tmp")
+        tmp.write_text(line + "\n", encoding="utf-8")
+        tmp.replace(REMOTE_STATUS_PATH)
+    except OSError:
+        pass
+
+
+def _maybe_auto_unassign(*, auto_unassign: bool, drive_synced: bool, delay_s: float = 8.0) -> bool:
+    if not auto_unassign:
+        return False
+    if not drive_synced:
+        print(
+            "[CU Guard] Skipping auto-unassign because Drive sync was NOT verified; fetch manually & stop VM.",
+            flush=True,
+        )
+        return False
+    print(f"[CU Guard] Drive sync verified. Waiting {delay_s:.0f}s to flush Drive before runtime.unassign()...", flush=True)
+    time.sleep(delay_s)
+    try:
+        from google.colab import runtime  # type: ignore[import-not-found]
+
+        print("[CU Guard] Calling google.colab.runtime.unassign() now (0 idle CUs).", flush=True)
+        runtime.unassign()
+        return True
+    except Exception as exc:
+        print(f"[CU Guard] Auto-unassign unavailable ({exc}); stop manually with `colab stop`.", flush=True)
+        return False
 
 
 def _run_guarded(cmd: list[str], *, env: dict[str, str], stage_timeout_s: int, deadline: float) -> None:
@@ -163,6 +199,8 @@ def main() -> None:
     ).split()
     drive_root_str = os.environ.get("B1_DRIVE_CACHE_DIR", "").strip()
     run_name = os.environ.get("B1_RUN_NAME", f"{variant}_{clip_mode}_p{n_pairs}_s{seed}").strip()
+    skip_untar = os.environ.get("B1_SKIP_UNTAR", "0").strip() == "1"
+    auto_unassign = os.environ.get("B1_AUTO_UNASSIGN", "0").strip() == "1"
 
     repo_dir = Path("/content/EmbodiedRL")
     run_dir = repo_dir / "runs" / "b1" / run_name
@@ -190,12 +228,14 @@ def main() -> None:
             )
 
         repo_dir.mkdir(parents=True, exist_ok=True)
-        _run_guarded(
-            ["tar", "-xzf", "/content/embodied_rl_src.tar.gz", "-C", str(repo_dir)],
-            env=os.environ.copy(),
-            stage_timeout_s=60,
-            deadline=deadline,
-        )
+        _write_remote_status("RUNNING", run_name=run_name, extra=f"phase={phase} stage=unpack")
+        if not skip_untar:
+            _run_guarded(
+                ["tar", "-xzf", "/content/embodied_rl_src.tar.gz", "-C", str(repo_dir)],
+                env=os.environ.copy(),
+                stage_timeout_s=60,
+                deadline=deadline,
+            )
         os.chdir(repo_dir)
         src_path = str(repo_dir / "src")
         if src_path not in sys.path:
@@ -374,6 +414,29 @@ def main() -> None:
             f"\n[remote-b1-w3] Packed {tar_p} ({tar_p.stat().st_size / 1024:.1f} KB, ok={status['ok']}, elapsed={status['elapsed_seconds']}s)",
             flush=True,
         )
+        drive_synced = False
+        if drive_root is not None and Path("/content/drive/MyDrive").exists():
+            try:
+                dst_run = drive_root / "runs_b1" / run_name
+                dst_run.mkdir(parents=True, exist_ok=True)
+                if run_dir.exists():
+                    _sync_tree_safe(run_dir, dst_run, label=f"Final Drive sync {run_name}")
+                tmp_tar = dst_run / ".b1_train_reports.tar.gz.tmp"
+                dst_tar = dst_run / "b1_train_reports.tar.gz"
+                shutil.copy2(tar_p, tmp_tar)
+                tmp_tar.replace(dst_tar)
+                if REMOTE_LOG_PATH.exists():
+                    tmp_log = dst_run / ".b1_train_remote.log.tmp"
+                    shutil.copy2(REMOTE_LOG_PATH, tmp_log)
+                    tmp_log.replace(dst_run / "b1_train_remote.log")
+                if hasattr(os, "sync"):
+                    os.sync()
+                drive_synced = dst_tar.exists() and dst_tar.stat().st_size == tar_p.stat().st_size
+                print(f"[remote-b1-w3/drive] Final archive verified on Drive: {dst_tar} (ok={drive_synced})", flush=True)
+            except OSError as exc:
+                print(f"[remote-b1-w3/drive] WARN final Drive sync failed: {exc}", flush=True)
+        _write_remote_status("DONE" if status["ok"] else "FAILED", run_name=run_name, extra=f"elapsed={status['elapsed_seconds']}s drive_synced={int(drive_synced)}")
+        _maybe_auto_unassign(auto_unassign=auto_unassign, drive_synced=drive_synced)
 
 
 if __name__ == "__main__":
