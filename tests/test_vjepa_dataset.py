@@ -17,10 +17,18 @@ from embodied_rl.tracking.render import OffscreenMuJoCoRenderer
 
 
 def _load_script(name: str):
-    path = Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py"
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(scripts_dir) / f"{name}.py"
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -165,3 +173,114 @@ def test_vjepa_gate1_guards_metrics_and_leakage_detection() -> None:
     ]
     with pytest.raises(AssertionError, match="APPEARANCE_CTRL LEAKAGE"):
         g1.verify_zero_leakage_splits(leaky_app)
+
+
+def test_vjepa_batch_surprise_and_parallel_collection(tmp_path) -> None:
+    """Verify vectorized calibrated_surprise_batch and multi-process collect_dataset(workers=2) (no torch required)."""
+    col = _load_script("collect_vjepa_dataset")
+    g1 = _load_script("train_vjepa_gate1")
+
+    rng = np.random.default_rng(7)
+    zr = rng.standard_normal((5, 2, 5, 8)).astype(np.float32)
+    zh = rng.standard_normal((5, 2, 5, 8)).astype(np.float32)
+    zp = rng.standard_normal((5, 2, 5, 8)).astype(np.float32)
+    raw_b, cal_b = g1.calibrated_surprise_batch(zr, zh, zp)
+    for i in range(5):
+        raw_i, cal_i = g1.calibrated_surprise_score(zr[i], zh[i], zp[i])
+        assert abs(float(raw_b[i]) - raw_i) < 1e-6
+        assert abs(float(cal_b[i]) - cal_i) < 1e-6
+
+    summary = col.collect_dataset(
+        out_dir=tmp_path / "ds_par",
+        episodes=10,
+        cameras=["wrist_cam", "side_cam"],
+        img_size=64,
+        frame_stride=25,
+        runs_root=tmp_path / "empty_runs",
+        seed=123,
+        workers=2,
+    )
+    assert summary["dropped_episodes"] == 0
+    manifest = [json.loads(line) for line in (tmp_path / "ds_par" / "manifest.jsonl").read_text().splitlines()]
+    train_recs, val_recs, app_recs = g1.verify_zero_leakage_splits(manifest)
+    assert len(train_recs) >= 4 and len(val_recs) >= 4
+    assert len(app_recs) == len(val_recs)
+
+
+def test_vjepa_gate1_torch_vectorized_models(tmp_path) -> None:
+    """Verify GPU quadrant pooling and vectorized Model 2A/2B end-to-end when PyTorch is installed (e.g. Colab)."""
+    torch = pytest.importorskip("torch")
+
+    col = _load_script("collect_vjepa_dataset")
+    g1 = _load_script("train_vjepa_gate1")
+
+    rng = np.random.default_rng(7)
+    patches = rng.standard_normal((3, 16 * 16, 12)).astype(np.float32)
+    gpu_pooled = g1._pool_quadrants_gpu(torch.from_numpy(patches), expected_grid=16).numpy()
+    for b in range(3):
+        ref = g1.pool_spatial_quadrants(patches[b], expected_grid=16)
+        assert np.allclose(gpu_pooled[b], ref, atol=1e-5)
+    with pytest.raises(ValueError, match="Expected single-tubelet"):
+        g1._pool_quadrants_gpu(torch.zeros((2, 1024, 8)), expected_grid=16)
+
+    col.collect_dataset(
+        out_dir=tmp_path / "ds_torch",
+        episodes=10,
+        cameras=["wrist_cam", "side_cam"],
+        img_size=64,
+        frame_stride=25,
+        runs_root=tmp_path / "empty_runs",
+        seed=123,
+        workers=2,
+    )
+    manifest = [json.loads(line) for line in (tmp_path / "ds_torch" / "manifest.jsonl").read_text().splitlines()]
+    train_recs, val_recs, app_recs = g1.verify_zero_leakage_splits(manifest)
+
+    d_vis, d_llm = 16, 12
+    vision_latents = {}
+    pixel_diffs = {}
+    ep_scalars = {}
+    code_embs = {}
+    for rec in manifest:
+        ep_id = int(rec["episode_id"])
+        with np.load(tmp_path / "ds_torch" / rec["npz_file"]) as arr:
+            T = arr["frames_wrist_cam"].shape[0]
+            ep_scalars[ep_id] = {
+                "macro_actions": arr["macro_actions"].astype(np.float32),
+                "in_contact": arr["in_contact"].astype(np.int8),
+                "rim_snag": arr["rim_snag"].astype(np.int8),
+            }
+        vision_latents[ep_id] = rng.standard_normal((T, 2, 5, d_vis)).astype(np.float16)
+        pixel_diffs[ep_id] = np.abs(rng.standard_normal((max(0, T - 1), 2))).astype(np.float32)
+        h = str(rec["code_sha256"])
+        if h not in code_embs:
+            code_embs[h] = rng.standard_normal((9, d_llm)).astype(np.float16)
+
+    res_2a = g1.train_and_eval_model_2a(
+        train_recs=train_recs,
+        val_recs=val_recs,
+        vision_latents=vision_latents,
+        code_embs=code_embs,
+        d_vis=d_vis,
+        d_llm=d_llm,
+        device="cpu",
+        epochs=2,
+    )
+    assert res_2a["gate1_2a_verdict"] in ("GO", "NO-GO")
+    assert "random_code_sanity_auroc" in res_2a
+
+    res_2b = g1.train_and_eval_model_2b(
+        dataset_dir=tmp_path / "ds_torch",
+        train_recs=train_recs,
+        val_recs=val_recs,
+        app_recs=app_recs,
+        vision_latents=vision_latents,
+        pixel_diffs=pixel_diffs,
+        d_vis=d_vis,
+        device="cpu",
+        epochs=2,
+        ep_scalars=ep_scalars,
+    )
+    assert res_2b["gate1_2b_verdict"] in ("GO", "NO-GO")
+    assert "val_cam_canonical_auroc" in res_2b
+    assert "val_cam_jittered_auroc" in res_2b

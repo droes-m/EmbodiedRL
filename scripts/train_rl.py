@@ -30,7 +30,7 @@ from embodied_rl.eval.evaluator import (
     format_simulator_feedback,
     probe_controller,
 )
-from embodied_rl.sandbox import extract_code, parse_code_intent
+from embodied_rl.sandbox import extract_code, parse_code_intent, validate_controller_code
 from embodied_rl.tasks import generate_task
 from embodied_rl.tracking import record_and_render_gif
 from embodied_rl.train import CompletionSample, GRPOConfig, PolicyBackend, create_trainer
@@ -61,14 +61,14 @@ def _parallel_map(fn, items: list) -> list:
     """Run sandboxed MuJoCo evaluations concurrently across CPU cores (each worker is a subprocess)."""
     if len(items) <= 1:
         return [fn(x) for x in items]
-    max_workers = min(len(items), os.cpu_count() or 4, 8)
+    max_workers = min(len(items), os.cpu_count() or 4, 12)
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         return list(pool.map(fn, items))
 
 
 def _write_atomic_archive(run_dir: Path, archive_path: Path) -> None:
     tmp_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
-    with tarfile.open(tmp_path, "w:gz") as tf:
+    with tarfile.open(tmp_path, "w:gz", compresslevel=1) as tf:
         tf.add(run_dir, arcname=run_dir.name)
     os.replace(tmp_path, archive_path)
 
@@ -98,12 +98,40 @@ def _is_sandbox_infra_warning(error_type: str | None, error_message: str | None)
 def _write_live_sync_archive(run_dir: Path, archive_path: Path) -> None:
     """Pack only lightweight dashboard files (metrics, best_controller, eval_media GIFs) for 15s live sync."""
     tmp_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
-    with tarfile.open(tmp_path, "w:gz") as tf:
+    with tarfile.open(tmp_path, "w:gz", compresslevel=1) as tf:
         for rel in ("config.yaml", "metrics.jsonl", "best_controller.json", "eval_media"):
             p = run_dir / rel
             if p.exists():
                 tf.add(p, arcname=f"{run_dir.name}/{rel}")
     os.replace(tmp_path, archive_path)
+
+
+class _AsyncLiveSync:
+    """Non-blocking background live-sync archiver (coalesces overlapping calls, flushes cleanly on exit)."""
+
+    def __init__(self, run_dir: Path, archive_path: Path | None) -> None:
+        self._run_dir = run_dir
+        self._archive_path = archive_path
+        self._pool = ThreadPoolExecutor(max_workers=1) if archive_path is not None else None
+        self._future = None
+
+    def trigger(self) -> None:
+        if self._pool is None or self._archive_path is None:
+            return
+        if self._future is not None and not self._future.done():
+            return
+        self._future = self._pool.submit(_write_live_sync_archive, self._run_dir, self._archive_path)
+
+    def flush(self) -> None:
+        if self._future is not None:
+            try:
+                self._future.result()
+            except Exception:
+                pass
+        if self._archive_path is not None:
+            _write_live_sync_archive(self._run_dir, self._archive_path)
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
 
 
 def rollout_tasks(
@@ -122,18 +150,50 @@ def rollout_tasks(
         max_tokens=max_tokens,
         temperature=temperature,
     )
-    t1_evals = _parallel_map(
-        lambda pair: evaluate_controller(
-            pair[0].completion_text, pair[1], reward_mode=reward_mode, trace_points=trace_points
-        ),
-        list(zip(t1_samples, specs, strict=True)),
-    )
+    # Merge Turn-1 eval + probe into ONE parallel wave (preserves strict RHO-REaaS disjoint seed isolation!)
+    if turns >= 2:
+        ast_ok = [validate_controller_code(extract_code(s1.completion_text))[0] for s1 in t1_samples]
+        jobs: list[tuple[str, int]] = [("eval", i) for i in range(len(specs))]
+        jobs.extend(("probe", i) for i in range(len(specs)) if ast_ok[i])
+
+        def _run_t1_job(job: tuple[str, int]):
+            kind, i = job
+            if kind == "eval":
+                return (
+                    kind,
+                    i,
+                    evaluate_controller(
+                        t1_samples[i].completion_text, specs[i], reward_mode=reward_mode, trace_points=trace_points
+                    ),
+                )
+            return (
+                kind,
+                i,
+                probe_controller(
+                    t1_samples[i].completion_text, specs[i], reward_mode=reward_mode, trace_points=trace_points
+                ),
+            )
+
+        t1_evals: list = [None] * len(specs)
+        probe1_map: dict[int, object] = {}
+        for kind, i, res in _parallel_map(_run_t1_job, jobs):
+            if kind == "eval":
+                t1_evals[i] = res
+            else:
+                probe1_map[i] = res
+    else:
+        t1_evals = _parallel_map(
+            lambda pair: evaluate_controller(
+                pair[0].completion_text, pair[1], reward_mode=reward_mode, trace_points=trace_points
+            ),
+            list(zip(t1_samples, specs, strict=True)),
+        )
+        probe1_map = {}
 
     records: list[dict] = []
     convs: list[list[dict[str, str]]] = []
     active_indices: list[int] = []
     max_probes = max(1, turns - 1)
-    need_probe1: list[int] = []
 
     for idx, (spec, s1, ev1) in enumerate(zip(specs, t1_samples, t1_evals, strict=True)):
         convs.append(
@@ -157,26 +217,9 @@ def rollout_tasks(
                 "feedback": None,
                 "repaired": False,
                 "probes_used": 0,
+                "probe1_eval": probe1_map.get(idx, ev1),
             }
         )
-        if turns >= 2:
-            if ev1.valid or ev1.error_type in ("runtime_error", "invalid_action", "timeout", "memory_limit"):
-                need_probe1.append(idx)
-            else:
-                records[idx]["probe1_eval"] = ev1
-
-    if need_probe1:
-        probe1_results = _parallel_map(
-            lambda i: probe_controller(
-                records[i]["turn1_sample"].completion_text,
-                records[i]["spec"],
-                reward_mode=reward_mode,
-                trace_points=trace_points,
-            ),
-            need_probe1,
-        )
-        for i, pr in zip(need_probe1, probe1_results, strict=True):
-            records[i]["probe1_eval"] = pr
 
     if turns >= 2:
         for idx, rec in enumerate(records):
@@ -301,6 +344,7 @@ def run_validation(
     manifest_path = run_dir / "eval_media" / "manifest.jsonl"
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    gif_jobs: list[tuple[int, object, str, Path, str]] = []
     for idx, rec in enumerate(records):
         spec = rec["spec"]
         ev1 = rec["turn1_eval"]
@@ -316,16 +360,29 @@ def run_validation(
         if render_gifs and idx < 2 and best_ev.valid:
             gif_name = f"step{step:04d}_{spec.task_id}.gif"
             gif_path = run_dir / "eval_media" / gif_name
-            meta = record_and_render_gif(
-                rec["best_code_text"],
-                spec,
-                spec.eval_seeds[0],
-                gif_path,
-                title=f"s{step} {spec.family}",
-                reward_mode=reward_mode,
-            )
-            if meta.get("gif"):
-                with manifest_path.open("a") as mf:
+            gif_jobs.append((idx, spec, rec["best_code_text"], gif_path, gif_name))
+
+    if gif_jobs:
+        if hasattr(trainer, "sleep_vllm"):
+            trainer.sleep_vllm()
+        metas = _parallel_map(
+            lambda j: (
+                j[1],
+                j[4],
+                record_and_render_gif(
+                    j[2],
+                    j[1],
+                    j[1].eval_seeds[0],
+                    j[3],
+                    title=f"s{step} {j[1].family}",
+                    reward_mode=reward_mode,
+                ),
+            ),
+            gif_jobs,
+        )
+        with manifest_path.open("a") as mf:
+            for spec, gif_name, meta in metas:
+                if meta.get("gif"):
                     mf.write(
                         json.dumps(
                             {
@@ -526,8 +583,8 @@ def main() -> None:
             )
             + "\n"
         )
-    if args.live_sync_archive is not None:
-        _write_live_sync_archive(run_dir, args.live_sync_archive)
+    live_sync = _AsyncLiveSync(run_dir, args.live_sync_archive)
+    live_sync.trigger()
 
     peg_difficulty = "easy" if args.curriculum else "standard"
     peg_recent_succ: collections.deque[float] = collections.deque(maxlen=3)
@@ -577,11 +634,10 @@ def main() -> None:
                 ev_final = rec["final_eval"]
                 t1_toks = len(rec["turn1_sample"].completion_ids)
                 t2_toks = len(rec["turn2_sample"].completion_ids) if rec["turn2_sample"] is not None else 0
-                n_assistant_toks = t1_toks + t2_toks
+                n_assistant_toks = sum(len(ts.completion_ids) for ts in rec["turn_samples"])
                 tok_counts.append(n_assistant_toks)
-                is_trunc = sample.loop_stopped or (
-                    t1_toks >= args.max_tokens - 2
-                    or (rec["turn2_sample"] is not None and t2_toks >= args.max_tokens - 2)
+                is_trunc = sample.loop_stopped or any(
+                    len(ts.completion_ids) >= args.max_tokens - 2 for ts in rec["turn_samples"]
                 )
                 truncated_flags.append(1.0 if is_trunc else 0.0)
 
@@ -743,8 +799,7 @@ def main() -> None:
         with metrics_path.open("a") as mf:
             mf.write(json.dumps(row) + "\n")
 
-        if args.live_sync_archive is not None:
-            _write_live_sync_archive(run_dir, args.live_sync_archive)
+        live_sync.trigger()
 
         if args.checkpoint_archive is not None and (step % args.eval_every == 0 or step == total_steps):
             _write_atomic_archive(run_dir, args.checkpoint_archive)
@@ -778,6 +833,9 @@ def main() -> None:
                 flush=True,
             )
 
+    live_sync.flush()
+    if hasattr(trainer, "sleep_vllm"):
+        trainer.sleep_vllm()
     print(f"\nFinished! Inspect in dashboard: .venv/bin/python scripts/dashboard.py\nRun: {run_dir}")
 
 

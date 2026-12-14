@@ -28,8 +28,10 @@ if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
     os.environ.setdefault("MUJOCO_GL", "egl")
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+import multiprocessing
 import time
 from pathlib import Path
 
@@ -387,33 +389,17 @@ def apply_camera_pose_jitter(
             model.cam_quat[cid] = q_new / max(float(np.linalg.norm(q_new)), 1e-8)
 
 
-def record_episode_multiview(
-    *,
-    code: str,
-    family: str,
-    task_seed: int,
-    eval_seed: int,
-    difficulty: str,
-    cameras: list[str],
-    img_size: int = 256,
-    frame_stride: int = 10,
-    appearance_jitter_seed: int | None = None,
-    camera_jitter_seed: int | None = None,
-    per_frame_flicker: bool = False,
-) -> dict | None:
-    """Decoupled sim-then-render: run sandboxed physics fast, then render multi-camera frames offline."""
-    spec = generate_task(
-        family,
-        seed=task_seed,
-        split="train",
-        k_eval_seeds=1,
-        k_probe_seeds=1,
-        difficulty=difficulty,
-    )
-    env = make_env(spec)
-    obs, task_info = env.reset(eval_seed)
+def _execute_controller_in_process(code: str, env, obs: dict, task_info: dict, spec, frame_stride: int, family: str):
+    """Fast-path execution ONLY for trusted procedural templates (untrusted LLM code always uses Sandbox)."""
+    ns: dict = {}
+    exec(compile(code, "<procedural>", "exec"), ns, ns)  # noqa: S102
+    ctrl = ns["Controller"]()
+    if hasattr(ctrl, "reset"):
+        ctrl.reset(task_info)
+    return _rollout_loop(ctrl.act, env, obs, task_info, spec, frame_stride, family)
 
-    # Phase 1: Pure physics rollout inside sandbox (zero rendering overhead -> no timeout survivorship bias!)
+
+def _rollout_loop(act_fn, env, obs: dict, task_info: dict, spec, frame_stride: int, family: str):
     keyframes_qpos: list[np.ndarray] = [env.data.qpos.copy()]
     keyframes_mocap: list[np.ndarray] = [env.data.mocap_pos.copy()]
     ee_pos_list: list[np.ndarray] = []
@@ -432,7 +418,6 @@ def record_episode_multiview(
         ee_force_list.append(frc)
         contact = int(np.linalg.norm(frc) > 1.0)
         in_contact_list.append(contact)
-        # Contact-verified rim snag: requires real contact force (zero mid-air false positives!)
         snag = 0
         if family == "arm3d_peg_in_hole" and mean_cmd is not None:
             top_z = float(task_info.get("socket_top_z", 0.065))
@@ -456,71 +441,168 @@ def record_episode_multiview(
     action_jerks: list[float] = []
     prev_action: np.ndarray | None = None
 
+    for _step_idx in range(spec.max_steps):
+        raw_action = act_fn(obs)
+        obs, done, info = env.step(np.asarray(raw_action, dtype=np.float64))
+        clipped = np.clip(np.asarray(raw_action, dtype=np.float32), -1.0, 1.0)
+        action_norms.append(float(np.linalg.norm(clipped)) / np.sqrt(spec.action_dim))
+        if prev_action is not None:
+            diff = clipped - prev_action
+            action_jerks.append(float(np.dot(diff, diff)) / spec.action_dim)
+        prev_action = clipped
+
+        action_acc += clipped
+        step_in_stride += 1
+        last_info = info
+
+        if step_in_stride >= frame_stride or done:
+            mean_a = action_acc / max(step_in_stride, 1)
+            dt_frac = float(step_in_stride) / float(frame_stride)
+            macro_actions.append(np.array([mean_a[0], mean_a[1], mean_a[2], dt_frac], dtype=np.float32))
+            keyframes_qpos.append(env.data.qpos.copy())
+            keyframes_mocap.append(env.data.mocap_pos.copy())
+            _record_state(obs, mean_a)
+            action_acc.fill(0.0)
+            step_in_stride = 0
+        if done:
+            break
+
+    return (
+        keyframes_qpos,
+        keyframes_mocap,
+        macro_actions,
+        ee_pos_list,
+        ee_vel_list,
+        ee_force_list,
+        in_contact_list,
+        rim_snag_list,
+        last_info,
+        initial_dist,
+        action_norms,
+        action_jerks,
+    )
+
+
+def _render_from_keyframes(
+    env,
+    keyframes_qpos: list[np.ndarray],
+    keyframes_mocap: list[np.ndarray],
+    *,
+    cameras: list[str],
+    img_size: int,
+    appearance_jitter_seed: int | None = None,
+    camera_jitter_seed: int | None = None,
+    per_frame_flicker: bool = False,
+) -> dict[str, np.ndarray]:
+    """Replay recorded `(qpos, mocap_pos)` via `mj_forward` and render all cameras cleanly."""
+    # Snapshot visual/camera state so the same env can render clean AND appearance_ctrl twins sequentially!
+    orig_light_pos = env.model.light_pos.copy() if env.model.nlight > 0 else None
+    orig_light_diff = env.model.light_diffuse.copy() if env.model.nlight > 0 else None
+    orig_hl_diff = env.model.vis.headlight.diffuse.copy()
+    orig_hl_amb = env.model.vis.headlight.ambient.copy()
+    orig_geom_rgba = env.model.geom_rgba.copy()
+    orig_cam_pos = env.model.cam_pos.copy()
+    orig_cam_quat = env.model.cam_quat.copy()
+
     try:
-        with SandboxedControllerClient(code=code, action_dim=spec.action_dim, episode_timeout_s=8.0) as client:
-            client.reset(task_info)
-            for _step_idx in range(spec.max_steps):
-                raw_action = client.act(obs)
-                obs, done, info = env.step(np.asarray(raw_action, dtype=np.float64))
-                clipped = np.clip(np.asarray(raw_action, dtype=np.float32), -1.0, 1.0)
-                action_norms.append(float(np.linalg.norm(clipped)) / np.sqrt(spec.action_dim))
-                if prev_action is not None:
-                    diff = clipped - prev_action
-                    action_jerks.append(float(np.dot(diff, diff)) / spec.action_dim)
-                prev_action = clipped
+        if appearance_jitter_seed is not None:
+            apply_appearance_jitter(env.model, np.random.default_rng(appearance_jitter_seed))
+        if camera_jitter_seed is not None:
+            apply_camera_pose_jitter(env.model, np.random.default_rng(camera_jitter_seed))
 
-                action_acc += clipped
-                step_in_stride += 1
-                last_info = info
+        flicker_rng = (
+            np.random.default_rng(appearance_jitter_seed + 777)
+            if (per_frame_flicker and appearance_jitter_seed is not None)
+            else None
+        )
+        base_hl_diff = env.model.vis.headlight.diffuse.copy()
+        base_l0_diff = env.model.light_diffuse[0].copy() if env.model.nlight > 0 else None
 
-                if step_in_stride >= frame_stride or done:
-                    mean_a = action_acc / max(step_in_stride, 1)
-                    dt_frac = float(step_in_stride) / float(frame_stride)
-                    macro_actions.append(np.array([mean_a[0], mean_a[1], mean_a[2], dt_frac], dtype=np.float32))
-                    keyframes_qpos.append(env.data.qpos.copy())
-                    keyframes_mocap.append(env.data.mocap_pos.copy())
-                    _record_state(obs, mean_a)
-                    action_acc.fill(0.0)
-                    step_in_stride = 0
-                if done:
-                    break
-    except SandboxError:
+        renderer = OffscreenMuJoCoRenderer(env.model, width=img_size, height=img_size, camera=cameras[0])
+        frames_by_cam: dict[str, list[np.ndarray]] = {c: [] for c in cameras}
+        try:
+            for qp, mp in zip(keyframes_qpos, keyframes_mocap):
+                env.data.qpos[:] = qp
+                if mp.size > 0:
+                    env.data.mocap_pos[:] = mp
+                if flicker_rng is not None:
+                    f_scale = float(flicker_rng.uniform(0.90, 1.10))
+                    env.model.vis.headlight.diffuse[:] = np.clip(base_hl_diff * f_scale, 0.15, 1.0)
+                    if base_l0_diff is not None:
+                        env.model.light_diffuse[0] = np.clip(base_l0_diff * f_scale, 0.15, 1.0)
+                mujoco.mj_forward(env.model, env.data)
+                for cam in cameras:
+                    frames_by_cam[cam].append(renderer.render(env.data, camera=cam))
+        finally:
+            renderer.close()
+        return {f"frames_{cam}": np.stack(frames_by_cam[cam], axis=0) for cam in cameras}
+    finally:
+        if orig_light_pos is not None:
+            env.model.light_pos[:] = orig_light_pos
+        if orig_light_diff is not None:
+            env.model.light_diffuse[:] = orig_light_diff
+        env.model.vis.headlight.diffuse[:] = orig_hl_diff
+        env.model.vis.headlight.ambient[:] = orig_hl_amb
+        env.model.geom_rgba[:] = orig_geom_rgba
+        env.model.cam_pos[:] = orig_cam_pos
+        env.model.cam_quat[:] = orig_cam_quat
+
+
+def record_episode_multiview(
+    *,
+    code: str,
+    family: str,
+    task_seed: int,
+    eval_seed: int,
+    difficulty: str,
+    cameras: list[str],
+    img_size: int = 256,
+    frame_stride: int = 10,
+    appearance_jitter_seed: int | None = None,
+    camera_jitter_seed: int | None = None,
+    per_frame_flicker: bool = False,
+    trusted_procedural: bool = False,
+    paired_app_jitter_seed: int | None = None,
+) -> dict | None:
+    """Decoupled sim-then-render: run physics fast, then render multi-camera frames (+ optional paired app_ctrl twin!)."""
+    spec = generate_task(
+        family,
+        seed=task_seed,
+        split="train",
+        k_eval_seeds=1,
+        k_probe_seeds=1,
+        difficulty=difficulty,
+    )
+    env = make_env(spec)
+    obs, task_info = env.reset(eval_seed)
+
+    try:
+        if trusted_procedural:
+            roll = _execute_controller_in_process(code, env, obs, task_info, spec, frame_stride, family)
+        else:
+            with SandboxedControllerClient(code=code, action_dim=spec.action_dim, episode_timeout_s=8.0) as client:
+                client.reset(task_info)
+                roll = _rollout_loop(client.act, env, obs, task_info, spec, frame_stride, family)
+    except (SandboxError, Exception):
         return None
+
+    (
+        keyframes_qpos,
+        keyframes_mocap,
+        macro_actions,
+        ee_pos_list,
+        ee_vel_list,
+        ee_force_list,
+        in_contact_list,
+        rim_snag_list,
+        last_info,
+        initial_dist,
+        action_norms,
+        action_jerks,
+    ) = roll
 
     steps_taken = int(env.step_count)
     final_state_hash = env.state_hash()
-
-    # Phase 2: Offline multi-camera rendering via mj_forward replay (completely outside sandbox!)
-    if appearance_jitter_seed is not None:
-        apply_appearance_jitter(env.model, np.random.default_rng(appearance_jitter_seed))
-    if camera_jitter_seed is not None:
-        apply_camera_pose_jitter(env.model, np.random.default_rng(camera_jitter_seed))
-
-    flicker_rng = (
-        np.random.default_rng(appearance_jitter_seed + 777)
-        if (per_frame_flicker and appearance_jitter_seed is not None)
-        else None
-    )
-    base_hl_diff = env.model.vis.headlight.diffuse.copy()
-    base_l0_diff = env.model.light_diffuse[0].copy() if env.model.nlight > 0 else None
-
-    renderer = OffscreenMuJoCoRenderer(env.model, width=img_size, height=img_size, camera=cameras[0])
-    frames_by_cam: dict[str, list[np.ndarray]] = {c: [] for c in cameras}
-    try:
-        for qp, mp in zip(keyframes_qpos, keyframes_mocap):
-            env.data.qpos[:] = qp
-            if mp.size > 0:
-                env.data.mocap_pos[:] = mp
-            if flicker_rng is not None:
-                f_scale = float(flicker_rng.uniform(0.90, 1.10))
-                env.model.vis.headlight.diffuse[:] = np.clip(base_hl_diff * f_scale, 0.15, 1.0)
-                if base_l0_diff is not None:
-                    env.model.light_diffuse[0] = np.clip(base_l0_diff * f_scale, 0.15, 1.0)
-            mujoco.mj_forward(env.model, env.data)
-            for cam in cameras:
-                frames_by_cam[cam].append(renderer.render(env.data, camera=cam))
-    finally:
-        renderer.close()
 
     reward = compute_episode_reward(
         valid=True,
@@ -533,33 +615,140 @@ def record_episode_multiview(
         mean_action_jerk=float(np.mean(action_jerks)) if action_jerks else 0.0,
     )
 
-    out: dict = {
+    shared_scalars = {
         "macro_actions": np.stack(macro_actions, axis=0) if macro_actions else np.zeros((0, 4), dtype=np.float32),
         "ee_pos": np.stack(ee_pos_list, axis=0),
         "ee_vel": np.stack(ee_vel_list, axis=0),
         "ee_force": np.stack(ee_force_list, axis=0),
         "in_contact": np.asarray(in_contact_list, dtype=np.uint8),
         "rim_snag": np.asarray(rim_snag_list, dtype=np.uint8),
-        "meta": {
-            "family": family,
-            "task_seed": task_seed,
-            "eval_seed": eval_seed,
-            "difficulty": difficulty,
-            "steps": steps_taken,
-            "num_frames": len(ee_pos_list),
-            "success": bool(last_info.get("success", False)),
-            "reward": round(float(reward), 4),
-            "final_distance": round(float(last_info.get("distance", 0.0)), 4),
-            "contact_frames": int(sum(in_contact_list)),
-            "rim_snag_frames": int(sum(rim_snag_list)),
-            "appearance_jitter_seed": appearance_jitter_seed,
-            "camera_jitter_seed": camera_jitter_seed,
-            "state_hash": final_state_hash,
-        },
     }
-    for cam in cameras:
-        out[f"frames_{cam}"] = np.stack(frames_by_cam[cam], axis=0)
+    base_meta = {
+        "family": family,
+        "task_seed": task_seed,
+        "eval_seed": eval_seed,
+        "difficulty": difficulty,
+        "steps": steps_taken,
+        "num_frames": len(ee_pos_list),
+        "success": bool(last_info.get("success", False)),
+        "reward": round(float(reward), 4),
+        "final_distance": round(float(last_info.get("distance", 0.0)), 4),
+        "contact_frames": int(sum(in_contact_list)),
+        "rim_snag_frames": int(sum(rim_snag_list)),
+        "appearance_jitter_seed": appearance_jitter_seed,
+        "camera_jitter_seed": camera_jitter_seed,
+        "state_hash": final_state_hash,
+    }
+
+    frames_main = _render_from_keyframes(
+        env,
+        keyframes_qpos,
+        keyframes_mocap,
+        cameras=cameras,
+        img_size=img_size,
+        appearance_jitter_seed=appearance_jitter_seed,
+        camera_jitter_seed=camera_jitter_seed,
+        per_frame_flicker=per_frame_flicker,
+    )
+    out: dict = {**shared_scalars, **frames_main, "meta": base_meta}
+
+    # Zero-duplicate-physics paired appearance_ctrl twin rendered from exact same keyframes & camera_jitter_seed!
+    if paired_app_jitter_seed is not None:
+        frames_app = _render_from_keyframes(
+            env,
+            keyframes_qpos,
+            keyframes_mocap,
+            cameras=cameras,
+            img_size=img_size,
+            appearance_jitter_seed=paired_app_jitter_seed,
+            camera_jitter_seed=camera_jitter_seed,
+            per_frame_flicker=True,
+        )
+        app_meta = dict(base_meta)
+        app_meta["appearance_jitter_seed"] = paired_app_jitter_seed
+        out["_paired_app_ctrl"] = {**shared_scalars, **frames_app, "meta": app_meta}
+
     return out
+
+
+def _worker_collect_job(payload: dict) -> list[dict]:
+    """ProcessPool worker: executes one job (+ paired val_appearance_ctrl twin), writes `.npz`, returns metadata rows."""
+    job = payload["job"]
+    out_dir = Path(payload["out_dir"])
+    cameras = payload["cameras"]
+    img_size = int(payload["img_size"])
+    frame_stride = int(payload["frame_stride"])
+    compress = bool(payload["compress"])
+    trust_proc = bool(payload["trust_procedural"]) and (job.get("regime") != "harvested_llm")
+    ep_id = int(payload["ep_id"])
+    app_ep_id = payload["app_ep_id"]
+    app_jitter_seed = payload["app_jitter_seed"]
+
+    rec = record_episode_multiview(
+        code=job["code"],
+        family=job["family"],
+        task_seed=job["task_seed"],
+        eval_seed=job["eval_seed"],
+        difficulty=job["difficulty"],
+        cameras=cameras,
+        img_size=img_size,
+        frame_stride=frame_stride,
+        appearance_jitter_seed=job["appearance_jitter_seed"],
+        camera_jitter_seed=job["camera_jitter_seed"],
+        per_frame_flicker=bool(job.get("per_frame_flicker", False)),
+        trusted_procedural=trust_proc,
+        paired_app_jitter_seed=app_jitter_seed,
+    )
+    if rec is None:
+        return []
+
+    saver = np.savez_compressed if compress else np.savez
+    code_hash = hashlib.sha256(job["code"].encode("utf-8")).hexdigest()[:16]
+    rows: list[dict] = []
+
+    def _pack_and_write(r_dict: dict, eid: int, *, split_name: str, regime: str, pair_id: str | None, src_eid: int | None):
+        npz_rel = f"episodes/ep_{eid:05d}.npz"
+        arrays = {k: v for k, v in r_dict.items() if k not in ("meta", "_paired_app_ctrl")}
+        saver(out_dir / npz_rel, **arrays)
+        meta = dict(r_dict["meta"])
+        meta.update(
+            {
+                "episode_id": eid,
+                "source_episode_id": src_eid,
+                "split": split_name,
+                "npz_file": npz_rel,
+                "policy_name": job["policy_name"],
+                "template_group": job["template_group"],
+                "bug_kind": job.get("bug_kind"),
+                "regime": regime,
+                "pair_id": pair_id,
+                "cameras": cameras,
+                "img_size": img_size,
+                "frame_stride": frame_stride,
+                "code_sha256": code_hash,
+                "code": job["code"],
+            }
+        )
+        rows.append(meta)
+
+    _pack_and_write(
+        rec,
+        ep_id,
+        split_name=job["split"],
+        regime=job["regime"],
+        pair_id=job["pair_id"],
+        src_eid=None,
+    )
+    if "_paired_app_ctrl" in rec and app_ep_id is not None:
+        _pack_and_write(
+            rec["_paired_app_ctrl"],
+            int(app_ep_id),
+            split_name="val_appearance_ctrl",
+            regime="appearance_ctrl",
+            pair_id=f"app_{ep_id:05d}",
+            src_eid=ep_id,
+        )
+    return rows
 
 
 def collect_dataset(
@@ -573,6 +762,9 @@ def collect_dataset(
     llm_bank_jsonl: Path | None = None,
     val_frac: float = 0.22,
     camera_jitter_prob: float = 0.4,
+    workers: int = 0,
+    compress: bool = False,
+    trust_procedural: bool = True,
     seed: int = 2026,
 ) -> dict:
     """Collect a leakage-free Gate 1 dataset with strict `train` vs. `val_unseen_code` + paired `appearance_ctrl`."""
@@ -698,86 +890,84 @@ def collect_dataset(
     train_jobs = _build_split_jobs("train", n_train_target, train_pairs, train_llm)
     val_jobs = _build_split_jobs("val_unseen_code", n_val_target, val_pairs, val_llm)
 
+    # Pre-assign deterministic episode IDs so ProcessPool workers write disjoint `.npz` files in parallel!
+    work_items: list[dict] = []
+    next_ep_id = 0
+    for job in train_jobs:
+        work_items.append(
+            {
+                "job": job,
+                "out_dir": str(out_dir),
+                "cameras": cameras,
+                "img_size": img_size,
+                "frame_stride": frame_stride,
+                "compress": compress,
+                "trust_procedural": trust_procedural,
+                "ep_id": next_ep_id,
+                "app_ep_id": None,
+                "app_jitter_seed": None,
+            }
+        )
+        next_ep_id += 1
+    for job in val_jobs:
+        eid = next_ep_id
+        app_eid = next_ep_id + 1
+        next_ep_id += 2
+        work_items.append(
+            {
+                "job": job,
+                "out_dir": str(out_dir),
+                "cameras": cameras,
+                "img_size": img_size,
+                "frame_stride": frame_stride,
+                "compress": compress,
+                "trust_procedural": trust_procedural,
+                "ep_id": eid,
+                "app_ep_id": app_eid,
+                "app_jitter_seed": int(rng.integers(10000, 999999)),
+            }
+        )
+
+    n_workers = workers if workers > 0 else (1 if len(work_items) <= 16 else min(6, os.cpu_count() or 4))
     saved = 0
     dropped = 0
-    saved_val_records: list[tuple[int, dict]] = []
     t0 = time.perf_counter()
+    all_rows: list[dict] = []
 
-    with manifest_path.open("w", encoding="utf-8") as mf:
-
-        def _run_and_save(job: dict, *, source_episode_id: int | None = None) -> int | None:
-            nonlocal saved, dropped
-            rec = record_episode_multiview(
-                code=job["code"],
-                family=job["family"],
-                task_seed=job["task_seed"],
-                eval_seed=job["eval_seed"],
-                difficulty=job["difficulty"],
-                cameras=cameras,
-                img_size=img_size,
-                frame_stride=frame_stride,
-                appearance_jitter_seed=job["appearance_jitter_seed"],
-                camera_jitter_seed=job["camera_jitter_seed"],
-                per_frame_flicker=bool(job.get("per_frame_flicker", False)),
-            )
-            if rec is None:
+    if n_workers <= 1:
+        for item in work_items:
+            rows = _worker_collect_job(item)
+            if not rows:
                 dropped += 1
-                return None
-            ep_id = saved
-            npz_rel = f"episodes/ep_{ep_id:05d}.npz"
-            arrays = {k: v for k, v in rec.items() if k != "meta"}
-            np.savez_compressed(out_dir / npz_rel, **arrays)
+            else:
+                all_rows.extend(rows)
+                saved += len(rows)
+    else:
+        print(f"[collect_vjepa] Launching {len(work_items)} jobs across {n_workers} parallel workers (compress={compress})...", flush=True)
+        # Always use `spawn` so EGL/OpenGL contexts are initialized cleanly per worker on Linux & macOS
+        mp_ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_ctx) as pool:
+            for rows in pool.map(_worker_collect_job, work_items, chunksize=4):
+                if not rows:
+                    dropped += 1
+                else:
+                    all_rows.extend(rows)
+                    saved += len(rows)
+                    if saved % 100 < len(rows):
+                        el = time.perf_counter() - t0
+                        print(f"[collect_vjepa] saved {saved} eps ({saved/max(el,1e-3):.1f} ep/s, dropped={dropped})", flush=True)
 
-            meta = dict(rec["meta"])
-            meta.update(
-                {
-                    "episode_id": ep_id,
-                    "source_episode_id": source_episode_id,
-                    "split": job["split"],
-                    "npz_file": npz_rel,
-                    "policy_name": job["policy_name"],
-                    "template_group": job["template_group"],
-                    "bug_kind": job.get("bug_kind"),
-                    "regime": job["regime"],
-                    "pair_id": job["pair_id"],
-                    "cameras": cameras,
-                    "img_size": img_size,
-                    "frame_stride": frame_stride,
-                    "code_sha256": hashlib.sha256(job["code"].encode("utf-8")).hexdigest()[:16],
-                    "code": job["code"],
-                }
-            )
-            mf.write(json.dumps(meta) + "\n")
-            saved += 1
-            return ep_id
+    all_rows.sort(key=lambda r: int(r["episode_id"]))
+    with manifest_path.open("w", encoding="utf-8") as mf:
+        for row in all_rows:
+            mf.write(json.dumps(row) + "\n")
 
-        for job in train_jobs:
-            _run_and_save(job)
-            if saved > 0 and saved % 50 == 0:
-                el = time.perf_counter() - t0
-                print(f"[collect_vjepa] saved {saved} eps ({saved/max(el,1e-3):.1f} ep/s, dropped={dropped})", flush=True)
-
-        for job in val_jobs:
-            eid = _run_and_save(job)
-            if eid is not None:
-                saved_val_records.append((eid, job))
-
-        # Paired appearance_ctrl duplicates: STRICTLY 1-to-1 copies of held-out `val_unseen_code` episodes
-        # preserving exact physics AND exact `camera_jitter_seed` so lighting/flicker invariance is unconfounded!
-        for src_eid, src_job in saved_val_records:
-            app_job = dict(src_job)
-            app_job["split"] = "val_appearance_ctrl"
-            app_job["regime"] = "appearance_ctrl"
-            app_job["pair_id"] = f"app_{src_eid:05d}"
-            app_job["appearance_jitter_seed"] = int(rng.integers(10000, 999999))
-            app_job["camera_jitter_seed"] = src_job["camera_jitter_seed"]
-            app_job["per_frame_flicker"] = True
-            _run_and_save(app_job, source_episode_id=src_eid)
-
+    n_val_saved = sum(1 for r in all_rows if r["split"] == "val_unseen_code")
+    n_app_saved = sum(1 for r in all_rows if r["split"] == "val_appearance_ctrl")
     elapsed = time.perf_counter() - t0
     print(
-        f"[collect_vjepa] DONE: saved={saved} (train={len(train_jobs)}, val={len(saved_val_records)}, "
-        f"val_app_ctrl={len(saved_val_records)}, dropped={dropped}) in {elapsed:.1f}s",
+        f"[collect_vjepa] DONE: saved={saved} (train={saved - n_val_saved - n_app_saved}, val={n_val_saved}, "
+        f"val_app_ctrl={n_app_saved}, dropped={dropped}) in {elapsed:.1f}s ({saved/max(elapsed,1e-3):.1f} ep/s)",
         flush=True,
     )
     summary = {
@@ -786,6 +976,8 @@ def collect_dataset(
         "dropped_episodes": dropped,
         "cameras": cameras,
         "img_size": img_size,
+        "workers": n_workers,
+        "compress": compress,
         "harvested_llm_counts": {k: len(v) for k, v in llm_bank.items()},
         "elapsed_seconds": round(elapsed, 2),
     }
@@ -803,6 +995,9 @@ def main() -> None:
     parser.add_argument("--runs-root", type=Path, default=Path("runs"))
     parser.add_argument("--llm-bank", type=Path, default=None, help="Optional tracked JSONL of harvested LLM controllers.")
     parser.add_argument("--camera-jitter-prob", type=float, default=0.4)
+    parser.add_argument("--workers", type=int, default=0, help="0=auto (1 for <=16 eps, else up to 6 parallel procs).")
+    parser.add_argument("--compress", action="store_true", help="Use slower zlib compression for .npz files.")
+    parser.add_argument("--sandbox-all", action="store_true", help="Run even procedural templates through OS sandbox.")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--dry-run", action="store_true", help="Collect 10 base + paired val_appearance_ctrl fast.")
     args = parser.parse_args()
@@ -817,6 +1012,9 @@ def main() -> None:
         runs_root=args.runs_root,
         llm_bank_jsonl=args.llm_bank,
         camera_jitter_prob=args.camera_jitter_prob,
+        workers=args.workers,
+        compress=args.compress,
+        trust_procedural=not args.sandbox_all,
         seed=args.seed,
     )
     print(json.dumps(summary, indent=2))

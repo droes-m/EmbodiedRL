@@ -31,6 +31,8 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import gc
 import inspect
 import json
@@ -85,6 +87,22 @@ def calibrated_surprise_score(
     expected_motion = float(np.mean(np.abs(z_hat - z_prev)))
     ratio = (raw / (motion + eps)) * min(2.0, expected_motion / (eps + 0.05))
     return raw, float(ratio)
+
+
+def calibrated_surprise_batch(
+    z_real: np.ndarray,
+    z_hat: np.ndarray,
+    z_prev: np.ndarray,
+    *,
+    eps: float = 1e-3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized `(raw_l1, calibrated_ratio)` over `(N, C, 5, D)` arrays."""
+    axes = tuple(range(1, z_real.ndim))
+    raw = np.mean(np.abs(z_real - z_hat), axis=axes)
+    motion = np.mean(np.abs(z_real - z_prev), axis=axes)
+    expected_motion = np.mean(np.abs(z_hat - z_prev), axis=axes)
+    ratio = (raw / (motion + eps)) * np.minimum(2.0, expected_motion / (eps + 0.05))
+    return raw.astype(np.float64), ratio.astype(np.float64)
 
 
 def evaluate_counterfactual_pair_ranking(
@@ -211,6 +229,41 @@ def _select_device() -> str:
     return "cpu"
 
 
+def _autocast_ctx(device: str):
+    import torch
+
+    if device == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def _pool_quadrants_gpu(patch_tokens, *, expected_grid: int):
+    """Pool `(B, N_patches, D)` directly on GPU into `(B, 5, D)`: `[global, TL, TR, BL, BR]`.
+
+    Eliminates 51-115x GPU->CPU transfer overhead while preserving the strict single-tubelet grid guard.
+    """
+    import torch
+
+    b, n_p, d = patch_tokens.shape
+    if n_p != expected_grid * expected_grid:
+        raise ValueError(
+            f"Expected single-tubelet spatial grid {expected_grid}x{expected_grid}={expected_grid**2} "
+            f"patches, got {n_p} (multi-tubelet tensor must be sliced to its last temporal tubelet first!)"
+        )
+    mid = expected_grid // 2
+    grid = patch_tokens.float().view(b, expected_grid, expected_grid, d)
+    return torch.stack(
+        [
+            patch_tokens.float().mean(dim=1),
+            grid[:, :mid, :mid].reshape(b, -1, d).mean(dim=1),
+            grid[:, :mid, mid:].reshape(b, -1, d).mean(dim=1),
+            grid[:, mid:, :mid].reshape(b, -1, d).mean(dim=1),
+            grid[:, mid:, mid:].reshape(b, -1, d).mean(dim=1),
+        ],
+        dim=1,
+    )
+
+
 def extract_multiview_vision_latents(
     *,
     dataset_dir: Path,
@@ -218,13 +271,14 @@ def extract_multiview_vision_latents(
     backbone: str,
     cameras: list[str],
     device: str,
-) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], int]:
-    """Extract causal multi-camera `(T, C, 5, D)` latents and `(T-1, C)` pixel-diffs per episode."""
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, dict[str, np.ndarray]], int]:
+    """Extract causal multi-camera `(T, C, 5, D)` latents, `(T-1, C)` pixel-diffs, and episode scalars in one pass."""
     import torch
 
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     pixel_diffs: dict[int, np.ndarray] = {}
     vision_latents: dict[int, np.ndarray] = {}
+    ep_scalars: dict[int, dict[str, np.ndarray]] = {}
 
     print(f"[Gate1/Vision] Loading '{backbone}' for cameras={cameras} on {device} ({dtype})...", flush=True)
     model = None
@@ -239,7 +293,7 @@ def extract_multiview_vision_latents(
         img_target = 256
         expected_grid = 16
     elif backbone == "vjepa2_1_hub":
-        # Keep Meta hub VisionTransformer in fp32 and run under torch.autocast("cuda", bf16) to avoid RoPE dtype mismatch
+        # Keep Meta hub VisionTransformer in fp32 and run under torch.amp.autocast("cuda", bf16) to avoid RoPE mismatch
         loaded = torch.hub.load("facebookresearch/vjepa2", "vjepa2_1_vit_large_384")
         model = (loaded[0] if isinstance(loaded, tuple) else loaded).to(device=device).eval()
         img_target = 384
@@ -255,89 +309,95 @@ def extract_multiview_vision_latents(
         raise ValueError(f"Unsupported vision backbone: {backbone}")
 
     # Direct ImageNet normalization with ZERO center-crop (avoids VJEPA2VideoProcessor's 23% border crop!)
-    mean = torch.tensor([0.485, 0.456, 0.406], device=device, dtype=dtype)
-    std = torch.tensor([0.229, 0.224, 0.225], device=device, dtype=dtype)
+    # For vjepa2_1_hub, normalize directly in fp32 (autocast handles bf16 matmuls) to avoid uint8->bf16->fp32 casts.
+    norm_dtype = torch.float32 if backbone == "vjepa2_1_hub" else dtype
+    mean = torch.tensor([0.485, 0.456, 0.406], device=device, dtype=norm_dtype).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], device=device, dtype=norm_dtype).view(1, 3, 1, 1)
 
-    def _encode_camera_frames(frames: np.ndarray) -> np.ndarray:
-        """Encode `(T, H, W, 3)` uint8 frames causally using `[f_{max(0, t-1)}, f_t]` motion pairs."""
-        t_len = frames.shape[0]
-        feats: list[np.ndarray] = []
+    if device == "cuda":
+        chunk = 24 if backbone == "vjepa2_1_hub" else (48 if backbone == "vjepa2_hf" else 64)
+    else:
         chunk = 8 if backbone == "vjepa2_1_hub" else 16
 
-        # Build causal 2-frame motion indices: t=0 -> (0,0), t>=1 -> (t-1, t)
-        prev_idx = np.maximum(0, np.arange(t_len) - 1)
-        cur_idx = np.arange(t_len)
+    def _encode_camera_frames_and_pdiff(frames: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Upload `(T, H, W, 3)` uint8 ONCE to GPU: compute pixel-diff, resize/norm once, encode causally."""
+        t_len = frames.shape[0]
+        # Single upload per camera!
+        f_u8 = torch.from_numpy(np.ascontiguousarray(frames)).to(device=device, non_blocking=(device == "cuda"))
+        f_f32 = f_u8.to(torch.float32) * (1.0 / 255.0)
+        if t_len >= 2:
+            pdiff = (f_f32[1:] - f_f32[:-1]).abs().mean(dim=(1, 2, 3)).cpu().numpy().astype(np.float32)
+        else:
+            pdiff = np.zeros((0,), dtype=np.float32)
+
+        # Convert to (T, 3, img_target, img_target) and ImageNet-normalize ONCE per frame (saves 2x resize/norm!)
+        x_all = f_f32.permute(0, 3, 1, 2)
+        if x_all.shape[-2] != img_target or x_all.shape[-1] != img_target:
+            x_all = torch.nn.functional.interpolate(
+                x_all, size=(img_target, img_target), mode="bilinear", align_corners=False
+            )
+        if x_all.dtype != norm_dtype:
+            x_all = x_all.to(norm_dtype)
+        x_all = (x_all - mean) / std
+
+        prev_idx = torch.clamp(torch.arange(t_len, device=device) - 1, min=0)
+        cur_idx = torch.arange(t_len, device=device)
+        pooled_chunks: list[torch.Tensor] = []
 
         for s in range(0, t_len, chunk):
             e = min(t_len, s + chunk)
             if backbone in ("vjepa2_hf", "vjepa2_1_hub"):
-                # Shape (B, 2, H, W, 3) -> (B, 2, 3, H, W)
-                pair_np = np.stack([frames[prev_idx[s:e]], frames[cur_idx[s:e]]], axis=1)
-                x = torch.from_numpy(pair_np).to(device=device, dtype=dtype).permute(0, 1, 4, 2, 3) / 255.0
-                B, T2, C3, H, W = x.shape
-                if H != img_target or W != img_target:
-                    x = torch.nn.functional.interpolate(
-                        x.reshape(B * T2, C3, H, W),
-                        size=(img_target, img_target),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).reshape(B, T2, C3, img_target, img_target)
-                x = (x - mean.view(1, 1, 3, 1, 1)) / std.view(1, 1, 3, 1, 1)
-
+                # Causal 2-frame motion pair [f_{max(0, t-1)}, f_t]: (B, 2, 3, H, W)
+                x_pair = torch.stack([x_all[prev_idx[s:e]], x_all[cur_idx[s:e]]], dim=1)
                 if backbone == "vjepa2_hf":
-                    # transformers VJEPA2Model expects pixel_values_videos: (B, T, C, H, W)
                     out = (
-                        model.get_vision_features(pixel_values_videos=x)
+                        model.get_vision_features(pixel_values_videos=x_pair)
                         if hasattr(model, "get_vision_features")
-                        else model(pixel_values_videos=x).last_hidden_state
+                        else model(pixel_values_videos=x_pair).last_hidden_state
                     )
                 else:
                     # Meta vjepa2 hub expects (B, C, T, H, W) under autocast
-                    x_hub = x.permute(0, 2, 1, 3, 4).float()
-                    with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=(device == "cuda")):
+                    x_hub = x_pair.permute(0, 2, 1, 3, 4)
+                    with _autocast_ctx(device):
                         out = model(x_hub)
                     if hasattr(out, "last_hidden_state"):
                         out = out.last_hidden_state
-                out_np = out.float().cpu().numpy()
-                for b in range(out_np.shape[0]):
-                    feats.append(pool_spatial_quadrants(out_np[b], expected_grid=expected_grid))
+                pooled_chunks.append(_pool_quadrants_gpu(out, expected_grid=expected_grid).to(torch.float16))
             else:
-                # DINOv2 static-image SSL baseline: (B, 3, 224, 224)
-                sub_np = frames[s:e]
-                x = torch.from_numpy(sub_np).to(device=device, dtype=dtype).permute(0, 3, 1, 2) / 255.0
-                if x.shape[-2] != img_target or x.shape[-1] != img_target:
-                    x = torch.nn.functional.interpolate(
-                        x, size=(img_target, img_target), mode="bilinear", align_corners=False
-                    )
-                x = (x - mean.view(1, 3, 1, 1)) / std.view(1, 3, 1, 1)
-                out = model(pixel_values=x).last_hidden_state[:, 1:, :]  # drop CLS token -> 256 patches
-                out_np = out.float().cpu().numpy()
-                for b in range(out_np.shape[0]):
-                    feats.append(pool_spatial_quadrants(out_np[b], expected_grid=expected_grid))
-        return np.stack(feats, axis=0)  # (T, 5, D)
+                out = model(pixel_values=x_all[s:e]).last_hidden_state[:, 1:, :]
+                pooled_chunks.append(_pool_quadrants_gpu(out, expected_grid=expected_grid).to(torch.float16))
+
+        lat_fp16 = torch.cat(pooled_chunks, dim=0).cpu().numpy()  # (T, 5, D) fp16
+        return lat_fp16, pdiff
+
+    def _load_npz_item(rec: dict) -> tuple[int, list[np.ndarray], dict[str, np.ndarray]]:
+        ep_id = int(rec["episode_id"])
+        with np.load(dataset_dir / rec["npz_file"]) as arr:
+            cam_frames = [arr[f"frames_{cam}"] for cam in cameras]
+            scalars = {
+                "macro_actions": arr["macro_actions"].astype(np.float32),
+                "in_contact": arr["in_contact"].astype(np.int8),
+                "rim_snag": arr["rim_snag"].astype(np.int8),
+            }
+        return ep_id, cam_frames, scalars
 
     d_vis = 0
     t0 = time.perf_counter()
-    with torch.no_grad():
-        for idx, rec in enumerate(manifest):
-            ep_id = int(rec["episode_id"])
-            arr = np.load(dataset_dir / rec["npz_file"])
+    with torch.inference_mode(), ThreadPoolExecutor(max_workers=4) as io_pool:
+        futures = [io_pool.submit(_load_npz_item, rec) for rec in manifest]
+        for idx, fut in enumerate(futures):
+            ep_id, cam_frames, scalars = fut.result()
+            ep_scalars[ep_id] = scalars
             cam_lats: list[np.ndarray] = []
             cam_pdiffs: list[np.ndarray] = []
-            for cam in cameras:
-                frames = arr[f"frames_{cam}"]
-                t_len = frames.shape[0]
-                if t_len >= 2:
-                    f32 = frames.astype(np.float32) / 255.0
-                    pdiff = np.mean(np.abs(f32[1:] - f32[:-1]), axis=(1, 2, 3)).astype(np.float32)
-                else:
-                    pdiff = np.zeros((0,), dtype=np.float32)
-                cam_pdiffs.append(pdiff)
-                cam_lats.append(_encode_camera_frames(frames))
+            for frames in cam_frames:
+                lat_c, pdiff_c = _encode_camera_frames_and_pdiff(frames)
+                cam_lats.append(lat_c)
+                cam_pdiffs.append(pdiff_c)
 
-            ep_lat = np.stack(cam_lats, axis=1)  # (T, C, 5, D)
+            ep_lat = np.stack(cam_lats, axis=1)  # (T, C, 5, D) fp16
             d_vis = int(ep_lat.shape[-1])
-            vision_latents[ep_id] = ep_lat.astype(np.float16)
+            vision_latents[ep_id] = ep_lat
             pixel_diffs[ep_id] = np.stack(cam_pdiffs, axis=1)  # (T-1, C)
 
             if (idx + 1) % 50 == 0 or idx + 1 == len(manifest):
@@ -351,7 +411,7 @@ def extract_multiview_vision_latents(
     gc.collect()
     if device == "cuda":
         torch.cuda.empty_cache()
-    return vision_latents, pixel_diffs, d_vis
+    return vision_latents, pixel_diffs, ep_scalars, d_vis
 
 
 def extract_code_embeddings(
@@ -362,7 +422,7 @@ def extract_code_embeddings(
     n_segments: int = 8,
     max_code_tokens: int = 1280,
 ) -> tuple[dict[str, np.ndarray], int]:
-    """Extract frozen `(n_segments + 1, D_llm)` hidden states using a physical-analysis prompt."""
+    """Extract frozen `(n_segments + 1, D_llm)` hidden states in length-sorted batches."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -380,6 +440,7 @@ def extract_code_embeddings(
     tok = AutoTokenizer.from_pretrained(llm_model_id, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    tok.padding_side = "right"
     llm = (
         AutoModelForCausalLM.from_pretrained(
             llm_model_id,
@@ -391,27 +452,49 @@ def extract_code_embeddings(
     )
     backbone = llm.model if hasattr(llm, "model") else llm
 
-    code_embs: dict[str, np.ndarray] = {}
-    d_llm = 0
-    with torch.no_grad():
-        for h, code in unique_codes.items():
-            # Physical-analysis suffix lets causal final tokens attend across the entire controller (fixes P1-3!)
-            prompt = (
+    # Physical-analysis suffix lets causal final tokens attend across the entire controller (fixes P1-3!)
+    items = [
+        (
+            h,
+            (
                 "Robot controller code:\n```python\n"
                 f"{code}\n"
                 "```\nAnalyze the exact physical motion, signs, gains, search behavior, and failure modes:"
-            )
-            enc = tok(prompt, return_tensors="pt", truncation=True, max_length=max_code_tokens).to(device)
-            hidden = backbone(**enc).last_hidden_state[0].float()  # (L, D)
-            L, d_llm = hidden.shape
-            edges = np.linspace(0, L, num=n_segments + 1).round().astype(int)
-            segs = []
-            for i in range(n_segments):
-                lo, hi = int(edges[i]), max(int(edges[i]) + 1, int(edges[i + 1]))
-                segs.append(hidden[lo:hi].mean(dim=0))
-            # Append final summary token (attends causally over all preceding tokens)
-            segs.append(hidden[-1])
-            code_embs[h] = torch.stack(segs, dim=0).cpu().numpy().astype(np.float16)
+            ),
+        )
+        for h, code in unique_codes.items()
+    ]
+    # Sort by length to minimize right-padding waste across each batch
+    items.sort(key=lambda kv: len(kv[1]))
+    batch_size = 16 if device == "cuda" else 8
+
+    code_embs: dict[str, np.ndarray] = {}
+    d_llm = 0
+    with torch.inference_mode():
+        for s in range(0, len(items), batch_size):
+            batch = items[s : s + batch_size]
+            prompts = [p for _h, p in batch]
+            enc = tok(
+                prompts,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_code_tokens,
+            ).to(device)
+            hidden_all = backbone(**enc).last_hidden_state  # (B, L_max, D)
+            lengths = enc["attention_mask"].sum(dim=1).tolist()
+            d_llm = int(hidden_all.shape[-1])
+            for b, (h, _p) in enumerate(batch):
+                L = max(1, int(lengths[b]))
+                hidden = hidden_all[b, :L].float()
+                edges = np.linspace(0, L, num=n_segments + 1).round().astype(int)
+                segs = []
+                for i in range(n_segments):
+                    lo, hi = int(edges[i]), max(int(edges[i]) + 1, int(edges[i + 1]))
+                    segs.append(hidden[lo:hi].mean(dim=0))
+                # Append final summary token (attends causally over all preceding tokens)
+                segs.append(hidden[-1])
+                code_embs[h] = torch.stack(segs, dim=0).cpu().numpy().astype(np.float16)
 
     del llm, backbone, tok
     gc.collect()
@@ -487,6 +570,38 @@ def build_model_2a(d_vis: int, d_llm: int, n_code_tokens: int, k_keyframes: int 
     return CameraAgnosticCodeToJEPA()
 
 
+def _pack_model_2a_base(
+    recs: list[dict],
+    vision_latents: dict[int, np.ndarray],
+    k_keyframes: int,
+    device: str,
+):
+    import torch
+
+    vis_dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    z0s, targets, fams, succs, snags, rews, ep_ids = [], [], [], [], [], [], []
+    for r in recs:
+        eid = int(r["episode_id"])
+        lat = vision_latents[eid]  # (T, C, 5, D) fp16
+        idx = uniform_keyframe_indices(lat.shape[0], k_keyframes)
+        z0s.append(lat[0])
+        targets.append(lat[idx])
+        fams.append(1 if r["family"] == "arm3d_peg_in_hole" else 0)
+        succs.append(1.0 if r["success"] else 0.0)
+        snags.append(1.0 if int(r.get("rim_snag_frames", 0)) > 0 else 0.0)
+        rews.append(float(r["reward"]))
+        ep_ids.append(eid)
+    return (
+        torch.from_numpy(np.stack(z0s)).to(device=device, dtype=vis_dtype),
+        torch.from_numpy(np.stack(targets)).to(device=device, dtype=vis_dtype),
+        torch.tensor(fams, dtype=torch.long, device=device),
+        torch.tensor(succs, dtype=torch.float32, device=device),
+        torch.tensor(snags, dtype=torch.float32, device=device),
+        torch.tensor(rews, dtype=torch.float32, device=device),
+        ep_ids,
+    )
+
+
 def _train_model_2a_once(
     *,
     train_recs: list[dict],
@@ -499,62 +614,54 @@ def _train_model_2a_once(
     epochs: int,
     k_keyframes: int = 8,
     lr: float = 3e-4,
+    tr_base=None,
+    va_base=None,
 ) -> dict:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
 
     n_code_tokens = next(iter(code_embs.values())).shape[0]
+    vis_dtype = torch.bfloat16 if device == "cuda" else torch.float32
 
-    def _pack(recs: list[dict]):
-        z0s, targets, codes, fams, succs, snags, rews, ep_ids = [], [], [], [], [], [], [], []
-        for r in recs:
-            eid = int(r["episode_id"])
-            lat = vision_latents[eid].astype(np.float32)  # (T, C, 5, D)
-            idx = uniform_keyframe_indices(lat.shape[0], k_keyframes)
-            z0s.append(lat[0])
-            targets.append(lat[idx])
-            codes.append(code_embs[str(r["code_sha256"])].astype(np.float32))
-            fams.append(1 if r["family"] == "arm3d_peg_in_hole" else 0)
-            succs.append(1.0 if r["success"] else 0.0)
-            snags.append(1.0 if int(r.get("rim_snag_frames", 0)) > 0 else 0.0)
-            rews.append(float(r["reward"]))
-            ep_ids.append(eid)
-        return (
-            torch.tensor(np.stack(z0s), dtype=torch.float32),
-            torch.tensor(np.stack(targets), dtype=torch.float32),
-            torch.tensor(np.stack(codes), dtype=torch.float32),
-            torch.tensor(fams, dtype=torch.long),
-            torch.tensor(succs, dtype=torch.float32),
-            torch.tensor(snags, dtype=torch.float32),
-            torch.tensor(rews, dtype=torch.float32),
-            ep_ids,
-        )
+    if tr_base is None:
+        tr_base = _pack_model_2a_base(train_recs, vision_latents, k_keyframes, device)
+    if va_base is None:
+        va_base = _pack_model_2a_base(val_recs, vision_latents, k_keyframes, device)
 
-    tr = _pack(train_recs)
-    va = _pack(val_recs)
-    persist_l1 = float((va[1] - va[0].unsqueeze(1)).abs().mean().item())
+    tr_codes = torch.from_numpy(
+        np.stack([code_embs[str(r["code_sha256"])] for r in train_recs])
+    ).to(device=device, dtype=vis_dtype)
+    va_codes = torch.from_numpy(
+        np.stack([code_embs[str(r["code_sha256"])] for r in val_recs])
+    ).to(device=device, dtype=vis_dtype)
+
+    tr_z0, tr_zt, tr_fm, tr_sy, tr_sn, tr_rw, _tr_ep_ids = tr_base
+    va_z0, va_zt, va_fm, va_sy, va_sn, _va_rw, va_ep_ids = va_base
+    va_sy_np = va_sy.cpu().numpy()
+
+    persist_l1 = float((va_zt.float() - va_z0.float().unsqueeze(1)).abs().mean().item())
 
     model = build_model_2a(d_vis, d_llm, n_code_tokens, k_keyframes=k_keyframes).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2, fused=(device == "cuda"))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1))
     bs = 32
-    n_tr = tr[0].shape[0]
-    n_cams = tr[0].shape[1]
+    n_tr = tr_z0.shape[0]
+    n_cams = tr_z0.shape[1]
 
     for _ep in range(epochs):
         model.train()
-        perm = torch.randperm(n_tr)
+        perm = torch.randperm(n_tr, device=device)
         for s in range(0, n_tr, bs):
             idx = perm[s : s + bs]
-            z0 = tr[0][idx].to(device)
-            zt = tr[1][idx].to(device)
-            ch = tr[2][idx].to(device)
-            fm = tr[3][idx].to(device)
-            sy = tr[4][idx].to(device)
-            sn = tr[5][idx].to(device)
-            rw = tr[6][idx].to(device)
+            z0 = tr_z0[idx]
+            zt = tr_zt[idx]
+            ch = tr_codes[idx]
+            fm = tr_fm[idx]
+            sy = tr_sy[idx]
+            sn = tr_sn[idx]
+            rw = tr_rw[idx]
 
             # Camera-count dropout during training (when C >= 2, occasionally train on random single-view subset!)
             if n_cams >= 2 and float(torch.rand(1).item()) < 0.25:
@@ -565,70 +672,72 @@ def _train_model_2a_once(
                 z0_in = z0
                 zt_tgt = zt
 
-            z_hat, out = model(z0_in, ch, fm)
-            loss_lat = F.smooth_l1_loss(z_hat, zt_tgt)
-            loss_succ = F.binary_cross_entropy_with_logits(out[:, 0], sy)
-            loss_snag = F.binary_cross_entropy_with_logits(out[:, 1], sn)
-            loss_rew = F.smooth_l1_loss(out[:, 2], rw)
-            loss = loss_lat + 0.25 * loss_succ + 0.15 * loss_snag + 0.20 * loss_rew
+            with _autocast_ctx(device):
+                z_hat, out = model(z0_in, ch, fm)
+                loss_lat = F.smooth_l1_loss(z_hat, zt_tgt)
+                loss_succ = F.binary_cross_entropy_with_logits(out[:, 0], sy)
+                loss_snag = F.binary_cross_entropy_with_logits(out[:, 1], sn)
+                loss_rew = F.smooth_l1_loss(out[:, 2], rw)
+                loss = loss_lat + 0.25 * loss_succ + 0.15 * loss_snag + 0.20 * loss_rew
 
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
         sched.step()
 
-    def _eval_packed(packed, *, single_cam_idx: int | None = None):
+    def _eval_packed(z0_all, zt_all, codes_all, fm_all, *, single_cam_idx: int | None = None):
         model.eval()
-        z_hats, p_succs, pred_rews, l1s = [], [], [], []
-        with torch.no_grad():
-            for s in range(0, packed[0].shape[0], 64):
-                z0_b = packed[0][s : s + 64].to(device)
-                zt_b = packed[1][s : s + 64].to(device)
+        z_hats, p_succs, pred_rews = [], [], []
+        l1_sum = torch.zeros((), dtype=torch.float64, device=device)
+        n_total = z0_all.shape[0]
+        with torch.inference_mode(), _autocast_ctx(device):
+            for s in range(0, n_total, 64):
+                z0_b = z0_all[s : s + 64]
+                zt_b = zt_all[s : s + 64]
                 if single_cam_idx is not None:
                     z0_b = z0_b[:, single_cam_idx : single_cam_idx + 1]
                     zt_b = zt_b[:, :, single_cam_idx : single_cam_idx + 1]
-                zh, ob = model(z0_b, packed[2][s : s + 64].to(device), packed[3][s : s + 64].to(device))
-                l1s.append(float((zh - zt_b).abs().mean().item()) * z0_b.shape[0])
-                z_hats.append(zh.mean(dim=2).cpu())  # (b, K, 5, D) camera-averaged
-                p_succs.append(torch.sigmoid(ob[:, 0]).cpu().numpy())
-                pred_rews.append(ob[:, 2].cpu().numpy())
-        val_l1 = sum(l1s) / max(packed[0].shape[0], 1)
+                zh, ob = model(z0_b, codes_all[s : s + 64], fm_all[s : s + 64])
+                l1_sum += (zh.float() - zt_b.float()).abs().mean().to(torch.float64) * z0_b.shape[0]
+                z_hats.append(zh.float().mean(dim=2))  # (b, K, 5, D) kept on device for probe!
+                p_succs.append(torch.sigmoid(ob[:, 0].float()).cpu().numpy())
+                pred_rews.append(ob[:, 2].float().cpu().numpy())
+        val_l1 = float(l1_sum.item()) / max(n_total, 1)
         return val_l1, torch.cat(z_hats, dim=0), np.concatenate(p_succs), np.concatenate(pred_rews)
 
-    val_l1, z_hat_va, p_succ, pred_rew = _eval_packed(va)
-    succ_auroc = compute_auroc(va[4].numpy(), p_succ)
+    val_l1, z_hat_va, p_succ, pred_rew = _eval_packed(va_z0, va_zt, va_codes, va_fm)
+    succ_auroc = compute_auroc(va_sy_np, p_succ)
     cf_acc, cf_pairs = evaluate_counterfactual_pair_ranking(
-        val_recs, {eid: float(pred_rew[i]) for i, eid in enumerate(va[7])}
+        val_recs, {eid: float(pred_rew[i]) for i, eid in enumerate(va_ep_ids)}
     )
     l1_reduction = (persist_l1 - val_l1) / max(persist_l1, 1e-6)
 
     # Visual-imagination-only linear probe on detached `z_hat` (P1-3: proves z_hat itself carries outcome signal!)
-    _, z_hat_tr, _, _ = _eval_packed(tr)
+    _, z_hat_tr, _, _ = _eval_packed(tr_z0, tr_zt, tr_codes, tr_fm)
     probe = nn.Linear(k_keyframes * d_vis, 2).to(device)  # [logit_succ, pred_rew]
-    p_opt = torch.optim.AdamW(probe.parameters(), lr=1e-3, weight_decay=1e-2)
-    x_tr_p = z_hat_tr.mean(dim=2).reshape(n_tr, -1).to(device)
-    x_va_p = z_hat_va.mean(dim=2).reshape(va[0].shape[0], -1).to(device)
-    y_tr_s = tr[4].to(device)
-    y_tr_r = tr[6].to(device)
+    p_opt = torch.optim.AdamW(probe.parameters(), lr=1e-3, weight_decay=1e-2, fused=(device == "cuda"))
+    x_tr_p = z_hat_tr.mean(dim=2).reshape(n_tr, -1).detach()
+    x_va_p = z_hat_va.mean(dim=2).reshape(va_z0.shape[0], -1).detach()
     for _ in range(80):
         po = probe(x_tr_p)
-        pl = F.binary_cross_entropy_with_logits(po[:, 0], y_tr_s) + 0.5 * F.smooth_l1_loss(po[:, 1], y_tr_r)
-        p_opt.zero_grad()
+        pl = F.binary_cross_entropy_with_logits(po[:, 0], tr_sy) + 0.5 * F.smooth_l1_loss(po[:, 1], tr_rw)
+        p_opt.zero_grad(set_to_none=True)
         pl.backward()
         p_opt.step()
-    with torch.no_grad():
+    with torch.inference_mode():
         po_va = probe(x_va_p)
-        zhat_only_auroc = compute_auroc(va[4].numpy(), torch.sigmoid(po_va[:, 0]).cpu().numpy())
+        zhat_only_auroc = compute_auroc(va_sy_np, torch.sigmoid(po_va[:, 0]).cpu().numpy())
+        po_va_rew = po_va[:, 1].cpu().numpy()
         zhat_cf_acc, _ = evaluate_counterfactual_pair_ranking(
-            val_recs, {eid: float(po_va[i, 1].item()) for i, eid in enumerate(va[7])}
+            val_recs, {eid: float(po_va_rew[i]) for i, eid in enumerate(va_ep_ids)}
         )
 
     # Camera-count agnostic check: evaluate same model on C=1 view when trained on C>=2
     single_view_auroc = None
     if n_cams >= 2:
-        _l1_s, _zh_s, p_succ_s, _pr_s = _eval_packed(va, single_cam_idx=0)
-        single_view_auroc = _safe_round(compute_auroc(va[4].numpy(), p_succ_s))
+        _l1_s, _zh_s, p_succ_s, _pr_s = _eval_packed(va_z0, va_zt, va_codes, va_fm, single_cam_idx=0)
+        single_view_auroc = _safe_round(compute_auroc(va_sy_np, p_succ_s))
 
     go_cf = (cf_pairs > 0) and (not math.isnan(cf_acc)) and (cf_acc >= 0.75)
     go_auroc = (not math.isnan(succ_auroc)) and (succ_auroc >= 0.80)
@@ -659,6 +768,11 @@ def train_and_eval_model_2a(
     epochs: int = 40,
 ) -> dict:
     """Train Model 2A on `unseen_code` PLUS mandatory random-code-embedding leakage sanity check."""
+    k_keyframes = 8
+    # Pack vision/label tensors onto GPU ONCE and reuse for random-code sanity run!
+    tr_base = _pack_model_2a_base(train_recs, vision_latents, k_keyframes, device)
+    va_base = _pack_model_2a_base(val_recs, vision_latents, k_keyframes, device)
+
     real_res = _train_model_2a_once(
         train_recs=train_recs,
         val_recs=val_recs,
@@ -668,6 +782,9 @@ def train_and_eval_model_2a(
         d_llm=d_llm,
         device=device,
         epochs=epochs,
+        k_keyframes=k_keyframes,
+        tr_base=tr_base,
+        va_base=va_base,
     )
     # Random-code-embedding sanity control (must score ~0.50 on val_unseen_code!)
     rng = np.random.default_rng(9999)
@@ -684,6 +801,9 @@ def train_and_eval_model_2a(
         d_llm=d_llm,
         device=device,
         epochs=max(5, epochs // 2),
+        k_keyframes=k_keyframes,
+        tr_base=tr_base,
+        va_base=va_base,
     )
     real_res["random_code_sanity_auroc"] = rand_res["pre_exec_success_auroc"]
     real_res["random_code_sanity_cf_acc"] = rand_res["counterfactual_pair_acc"]
@@ -702,6 +822,13 @@ def build_model_2b(d_vis: int, act_dim: int = 4, hidden_dim: int = 384, max_len:
             super().__init__()
             self.view_in = nn.Linear(5 * d_vis + act_dim, hidden_dim)
             self.time_emb = nn.Embedding(max_len, hidden_dim)
+            # Precompute causal mask & time indices once (avoids ~112k per-forward allocations!)
+            self.register_buffer(
+                "causal_mask",
+                nn.Transformer.generate_square_subsequent_mask(max_len),
+                persistent=False,
+            )
+            self.register_buffer("time_ids", torch.arange(max_len, dtype=torch.long), persistent=False)
             # Cross-view attention layer (permutation-invariant over arbitrary camera set C!)
             cv_layer = nn.TransformerEncoderLayer(
                 d_model=hidden_dim, nhead=8, dim_feedforward=hidden_dim * 2, dropout=0.1, batch_first=True, norm_first=True
@@ -717,21 +844,41 @@ def build_model_2b(d_vis: int, act_dim: int = 4, hidden_dim: int = 384, max_len:
         def forward(self, z_seq: torch.Tensor, a_seq: torch.Tensor) -> torch.Tensor:
             # z_seq: (B, L, C, 5, D), a_seq: (B, L, act_dim) -> predicts z_{t+1} per view
             B, L, C, Q, D = z_seq.shape
-            a_exp = a_seq.unsqueeze(2).expand(B, L, C, -1)
+            a_exp = a_seq.to(z_seq.dtype).unsqueeze(2).expand(B, L, C, -1)
             x = torch.cat([z_seq.reshape(B, L, C, Q * D), a_exp], dim=-1)
             h = self.view_in(x)  # (B, L, C, H)
             # Always run cross_view even when C == 1 so FFN + LayerNorm distribution matches C >= 2!
             h = self.cross_view(h.reshape(B * L, C, -1)).reshape(B, L, C, -1)
-            t_ids = torch.arange(L, device=z_seq.device) % self.time_emb.num_embeddings
+            if L <= self.time_ids.shape[0]:
+                t_ids = self.time_ids[:L]
+                mask = self.causal_mask[:L, :L]
+            else:
+                t_ids = torch.arange(L, device=z_seq.device) % self.time_emb.num_embeddings
+                mask = nn.Transformer.generate_square_subsequent_mask(L, device=z_seq.device)
             h = h + self.time_emb(t_ids).view(1, L, 1, -1)
             # Causal temporal pass per camera stream (B*C, L, H)
             hc = h.permute(0, 2, 1, 3).reshape(B * C, L, -1)
-            mask = nn.Transformer.generate_square_subsequent_mask(L, device=z_seq.device)
             hc = self.temporal(hc, mask=mask, is_causal=True)
             dz = self.out_proj(hc).view(B, C, L, Q, D).permute(0, 2, 1, 3, 4)
             return z_seq + dz
 
     return CameraAgnosticActionPredictor()
+
+
+def _get_ep_scalars(
+    dataset_dir: Path,
+    rec: dict,
+    ep_scalars: dict[int, dict[str, np.ndarray]] | None,
+) -> dict[str, np.ndarray]:
+    ep_id = int(rec["episode_id"])
+    if ep_scalars is not None and ep_id in ep_scalars:
+        return ep_scalars[ep_id]
+    with np.load(dataset_dir / rec["npz_file"]) as arr:
+        return {
+            "macro_actions": arr["macro_actions"].astype(np.float32),
+            "in_contact": arr["in_contact"].astype(np.int8),
+            "rim_snag": arr["rim_snag"].astype(np.int8),
+        }
 
 
 def _train_model_2b_variant(
@@ -745,75 +892,90 @@ def _train_model_2b_variant(
     epochs: int = 30,
     win: int = 6,
     lr: float = 3e-4,
+    ep_scalars: dict[int, dict[str, np.ndarray]] | None = None,
 ):
-    """Train Model 2B (either Full or Free-Space-Only) using lazy window indexing (low CPU RAM!)."""
+    """Train Model 2B (Full or Free-Space-Only) using contiguous GPU-resident episode tensors + vectorized gather."""
     import torch
     import torch.nn.functional as F
 
-    # Store episode arrays once; build lightweight `(ep_idx, start_t)` index list (saves ~7 GB RAM!)
-    ep_data: list[tuple[np.ndarray, np.ndarray]] = []
-    index: list[tuple[int, int]] = []
+    z_chunks: list[np.ndarray] = []
+    a_chunks: list[np.ndarray] = []
+    starts_list: list[int] = []
+    offset = 0
+    act_dim = 4
+    n_cams = 1
 
     for r in train_recs:
-        arr = np.load(dataset_dir / r["npz_file"])
+        sc = _get_ep_scalars(dataset_dir, r, ep_scalars)
         lat = vision_latents[int(r["episode_id"])]  # (T, C, 5, D) fp16
-        act = arr["macro_actions"].astype(np.float32)  # (T-1, 4)
-        in_c = arr["in_contact"]
-        snag = arr["rim_snag"]
+        act = sc["macro_actions"].astype(np.float32)  # (T-1, 4)
+        in_c = sc["in_contact"]
+        snag = sc["rim_snag"]
         T = lat.shape[0]
         if T < win or act.shape[0] < T - 1:
             continue
-        eid_local = len(ep_data)
-        ep_data.append((lat, act))
+        act_dim = int(act.shape[-1])
+        n_cams = int(lat.shape[1])
+        # Pad 1 dummy action row per episode so `z_all` and `a_all` share exact global index `offset + s`
+        act_pad = np.zeros((T, act_dim), dtype=np.float32)
+        act_pad[: T - 1] = act[: T - 1]
+        z_chunks.append(lat)
+        a_chunks.append(act_pad)
         for s in range(0, T - win + 1, 2):
             if free_space_only and (int(in_c[s : s + win].sum()) > 0 or int(snag[s : s + win].sum()) > 0):
                 continue
-            index.append((eid_local, s))
+            starts_list.append(offset + s)
+        offset += T
 
-    act_dim = ep_data[0][1].shape[-1] if ep_data else 4
     model = build_model_2b(d_vis, act_dim=act_dim, max_len=win + 2).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    if not index:
+    if not starts_list:
         return model, n_params, 0
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+    vis_dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    z_all = torch.from_numpy(np.concatenate(z_chunks, axis=0)).to(device=device, dtype=vis_dtype)
+    a_all = torch.from_numpy(np.concatenate(a_chunks, axis=0)).to(device=device, dtype=torch.float32)
+    win_starts = torch.tensor(starts_list, dtype=torch.long, device=device)
+    offsets_z = torch.arange(win, dtype=torch.long, device=device)
+    offsets_a = torch.arange(win - 1, dtype=torch.long, device=device)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2, fused=(device == "cuda"))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1))
     bs = 32
     rng = np.random.default_rng(2026 + int(free_space_only))
-    n_cams = ep_data[0][0].shape[1]
+    n_win = len(starts_list)
 
     for _ep in range(epochs):
         model.train()
-        order = rng.permutation(len(index))
-        for start in range(0, len(order), bs):
-            batch_ids = order[start : start + bs]
-            z_b = np.stack([ep_data[index[i][0]][0][index[i][1] : index[i][1] + win] for i in batch_ids]).astype(np.float32)
-            a_b = np.stack([ep_data[index[i][0]][1][index[i][1] : index[i][1] + win - 1] for i in batch_ids])
-            zw = torch.from_numpy(z_b).to(device)
-            aw = torch.from_numpy(a_b).to(device)
+        perm = torch.randperm(n_win, device=device)
+        for start in range(0, n_win, bs):
+            st = win_starts[perm[start : start + bs]]
+            zw = z_all[st.unsqueeze(1) + offsets_z]  # (B, win, C, 5, D)
+            aw = a_all[st.unsqueeze(1) + offsets_a]  # (B, win-1, act_dim)
 
             # Camera-count dropout for camera-count agnosticism
             if n_cams >= 2 and float(rng.random()) < 0.25:
                 ci = int(rng.integers(0, n_cams))
                 zw = zw[:, :, ci : ci + 1]
 
-            z_pred1 = model(zw[:, :-1], aw)
-            loss_1 = F.l1_loss(z_pred1, zw[:, 1:])
+            with _autocast_ctx(device):
+                z_pred1 = model(zw[:, :-1], aw)
+                loss_1 = F.l1_loss(z_pred1, zw[:, 1:])
 
-            cur = zw[:, :1]
-            roll_losses = []
-            for k in range(min(3, aw.shape[1])):
-                nxt = model(cur, aw[:, : k + 1])[:, -1:]
-                roll_losses.append(F.l1_loss(nxt, zw[:, k + 1 : k + 2]))
-                cur = torch.cat([cur, nxt], dim=1)
-            loss = loss_1 + sum(roll_losses) / max(len(roll_losses), 1)
+                cur = zw[:, :1]
+                roll_losses = []
+                for k in range(min(3, aw.shape[1])):
+                    nxt = model(cur, aw[:, : k + 1])[:, -1:]
+                    roll_losses.append(F.l1_loss(nxt, zw[:, k + 1 : k + 2]))
+                    cur = torch.cat([cur, nxt], dim=1)
+                loss = loss_1 + sum(roll_losses) / max(len(roll_losses), 1)
 
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
         sched.step()
-    return model, n_params, len(index)
+    return model, n_params, n_win
 
 
 def train_and_eval_model_2b(
@@ -827,6 +989,7 @@ def train_and_eval_model_2b(
     d_vis: int,
     device: str,
     epochs: int = 30,
+    ep_scalars: dict[int, dict[str, np.ndarray]] | None = None,
 ) -> dict:
     """Train & evaluate Model 2B-Full (world-model accuracy + linear snag probe) AND Model 2B-Free (surprise)."""
     import torch
@@ -843,6 +1006,7 @@ def train_and_eval_model_2b(
         free_space_only=False,
         epochs=epochs,
         win=win,
+        ep_scalars=ep_scalars,
     )
     m_free, _, n_win_free = _train_model_2b_variant(
         dataset_dir=dataset_dir,
@@ -853,6 +1017,7 @@ def train_and_eval_model_2b(
         free_space_only=True,
         epochs=epochs,
         win=win,
+        ep_scalars=ep_scalars,
     )
 
     # Train lightweight linear snag probe on frozen `(z_t, z_{t+1} - z_t, a_t)` (representation quality check!)
@@ -861,122 +1026,230 @@ def train_and_eval_model_2b(
         for r in recs:
             if r["family"] != "arm3d_peg_in_hole":
                 continue
-            arr = np.load(dataset_dir / r["npz_file"])
+            sc = _get_ep_scalars(dataset_dir, r, ep_scalars)
             lat = vision_latents[int(r["episode_id"])].astype(np.float32)  # (T, C, 5, D)
-            act = arr["macro_actions"].astype(np.float32)
-            snag = arr["rim_snag"].astype(np.int64)
+            act = sc["macro_actions"].astype(np.float32)
+            snag = sc["rim_snag"].astype(np.int64)
+            n = min(lat.shape[0] - 1, act.shape[0])
+            if n <= 0:
+                continue
             lat_g = lat.mean(axis=(1, 2))  # (T, D) permutation-invariant camera+quadrant mean
-            for t in range(min(lat.shape[0] - 1, act.shape[0])):
-                Xs.append(np.concatenate([lat_g[t], lat_g[t + 1] - lat_g[t], act[t]], axis=0))
-                ys.append(int(snag[t + 1]))
+            Xs.append(np.concatenate([lat_g[:n], lat_g[1 : n + 1] - lat_g[:n], act[:n]], axis=1))
+            ys.append(snag[1 : n + 1])
         if not Xs:
             return None, None
-        return np.stack(Xs).astype(np.float32), np.asarray(ys, dtype=np.int64)
+        return np.concatenate(Xs, axis=0).astype(np.float32), np.concatenate(ys, axis=0).astype(np.int64)
 
     X_tr_pr, y_tr_pr = _extract_probe_Xy(train_recs)
     lin_probe = None
     if X_tr_pr is not None and y_tr_pr is not None and len(np.unique(y_tr_pr)) == 2:
         lin_probe = nn.Linear(X_tr_pr.shape[1], 1).to(device)
-        opt_p = torch.optim.AdamW(lin_probe.parameters(), lr=1e-3, weight_decay=1e-2)
+        opt_p = torch.optim.AdamW(lin_probe.parameters(), lr=1e-3, weight_decay=1e-2, fused=(device == "cuda"))
         xt = torch.from_numpy(X_tr_pr).to(device)
         yt = torch.from_numpy(y_tr_pr.astype(np.float32)).to(device)
         pos_ratio = float((yt == 0).sum().item()) / max(float((yt == 1).sum().item()), 1.0)
         pos_w = torch.tensor([pos_ratio], dtype=torch.float32, device=device)
         for _ in range(120):
             loss_p = F.binary_cross_entropy_with_logits(lin_probe(xt).squeeze(-1), yt, pos_weight=pos_w)
-            opt_p.zero_grad()
+            opt_p.zero_grad(set_to_none=True)
             loss_p.backward()
             opt_p.step()
 
-    def _predict_sliding_1step(model, lat: np.ndarray, act: np.ndarray) -> np.ndarray:
-        """Evaluate with sliding causal window `L <= win-1` matching training length (fixes P1-2!)."""
-        T = lat.shape[0]
-        preds = np.zeros((T - 1, *lat.shape[1:]), dtype=np.float32)
-        model.eval()
-        with torch.no_grad():
-            for t in range(T - 1):
-                s = max(0, t - (win - 2))
-                zt = torch.from_numpy(lat[s : t + 1]).to(device).unsqueeze(0)
-                at = torch.from_numpy(act[s : t + 1]).to(device).unsqueeze(0)
-                preds[t] = model(zt, at)[0, -1].cpu().numpy()
-        return preds
+    eval_bs = 256
+    vis_dtype = torch.bfloat16 if device == "cuda" else torch.float32
 
-    def _eval_split(recs: list[dict]) -> dict:
+    def _eval_split(recs: list[dict], *, return_cam_strat: bool = False):
+        """Batched GPU evaluation for 3-step rollout (2B-Full), sliding 1-step surprise (2B-Free), & linear probe."""
         m_full.eval()
         m_free.eval()
-        persist_3, pred_3 = [], []
-        y_snag = []
-        sc_free_ungated, sc_free_gated = [], []
-        sc_pix_ungated, sc_pix_gated = [], []
-        sc_probe = []
+        if lin_probe is not None:
+            lin_probe.eval()
 
-        with torch.no_grad():
-            for r in recs:
-                arr = np.load(dataset_dir / r["npz_file"])
-                lat = vision_latents[int(r["episode_id"])].astype(np.float32)
-                act = arr["macro_actions"].astype(np.float32)
-                snag = arr["rim_snag"].astype(np.int64)
-                pdiff = pixel_diffs[int(r["episode_id"])]  # (T-1, C)
-                T = lat.shape[0]
-                if T < 4 or act.shape[0] < T - 1:
-                    continue
+        # 1) Gather all 3-step rollout windows & peg episodes in one pass (zero .npz reads when ep_scalars cached)
+        roll_z0, roll_act, roll_zt3 = [], [], []
+        peg_eps: list[dict] = []
 
-                # 3-step rollout accuracy on Model 2B-Full
-                at_all = torch.from_numpy(act).to(device).unsqueeze(0)
-                for s in range(0, T - 3, 4):
-                    cur = torch.from_numpy(lat[s : s + 1]).to(device).unsqueeze(0)
-                    for k in range(3):
-                        nxt = m_full(cur, at_all[:, s : s + k + 1])[:, -1:]
-                        cur = torch.cat([cur, nxt], dim=1)
-                    pred_last = cur[0, -1].cpu().numpy()
-                    pred_3.append(float(np.mean(np.abs(pred_last - lat[s + 3]))))
-                    persist_3.append(float(np.mean(np.abs(lat[s] - lat[s + 3]))))
+        for r in recs:
+            ep_id = int(r["episode_id"])
+            sc = _get_ep_scalars(dataset_dir, r, ep_scalars)
+            lat = vision_latents[ep_id].astype(np.float32)
+            act = sc["macro_actions"].astype(np.float32)
+            snag = sc["rim_snag"].astype(np.int64)
+            pdiff = pixel_diffs[ep_id]  # (T-1, C)
+            T = lat.shape[0]
+            if T < 4 or act.shape[0] < T - 1:
+                continue
 
-                if r["family"] == "arm3d_peg_in_hole":
-                    z_hat_free = _predict_sliding_1step(m_free, lat, act)
-                    lat_g = lat.mean(axis=(1, 2))
-                    for t in range(T - 1):
-                        _raw, cal_e = calibrated_surprise_score(lat[t + 1], z_hat_free[t], lat[t])
-                        down_cmd = max(0.0, -float(act[t, 2]))
-                        mean_pdiff = float(np.mean(pdiff[t]))
-                        # Strictly symmetric ungated & down_cmd-gated scores!
-                        pix_stall = 1.0 / (mean_pdiff + 1e-3)
-                        y_snag.append(int(snag[t + 1]))
-                        sc_free_ungated.append(cal_e)
-                        sc_free_gated.append(cal_e * down_cmd)
-                        sc_pix_ungated.append(pix_stall)
-                        sc_pix_gated.append(pix_stall * down_cmd)
-                        if lin_probe is not None:
-                            feat = np.concatenate([lat_g[t], lat_g[t + 1] - lat_g[t], act[t]], axis=0)
-                            sc_probe.append(float(lin_probe(torch.from_numpy(feat).to(device)).item()))
+            for s in range(0, T - 3, 4):
+                roll_z0.append(lat[s])
+                roll_act.append(act[s : s + 3])
+                roll_zt3.append(lat[s + 3])
 
-        p3 = float(np.mean(persist_3)) if persist_3 else float("nan")
-        m3 = float(np.mean(pred_3)) if pred_3 else float("nan")
+            if r["family"] == "arm3d_peg_in_hole":
+                peg_eps.append(
+                    {
+                        "lat": lat,
+                        "act": act[: T - 1],
+                        "snag": snag,
+                        "pdiff": pdiff[: T - 1],
+                        "is_jittered": r.get("camera_jitter_seed") is not None,
+                    }
+                )
+
+        # 2) Batched 3-step rollout on Model 2B-Full (replaces ~30k B=1 calls with ~15 batched calls!)
+        persist_3_vals: list[np.ndarray] = []
+        pred_3_vals: list[np.ndarray] = []
+        with torch.inference_mode(), _autocast_ctx(device):
+            n_roll = len(roll_z0)
+            for s in range(0, n_roll, eval_bs):
+                e = min(n_roll, s + eval_bs)
+                z0_b = torch.from_numpy(np.stack(roll_z0[s:e])).to(device=device, dtype=vis_dtype)
+                a_b = torch.from_numpy(np.stack(roll_act[s:e])).to(device=device, dtype=torch.float32)
+                zt3_b = torch.from_numpy(np.stack(roll_zt3[s:e])).to(device=device, dtype=torch.float32)
+                cur = z0_b.unsqueeze(1)  # (B, 1, C, 5, D)
+                for k in range(3):
+                    nxt = m_full(cur, a_b[:, : k + 1])[:, -1:]
+                    cur = torch.cat([cur, nxt], dim=1)
+                pred_last = cur[:, -1].float()
+                axes = (1, 2, 3)
+                pred_3_vals.append((pred_last - zt3_b).abs().mean(dim=axes).cpu().numpy())
+                persist_3_vals.append((z0_b.float() - zt3_b).abs().mean(dim=axes).cpu().numpy())
+
+        # 3) Batched sliding 1-step predictions on Model 2B-Free across ALL peg episodes!
+        #    - Prefix t in 0..min(win-2, n-1): 1 causal forward pass per episode (exact causal equivalence!)
+        #    - Sliding t >= win-1: fixed-length L = win-1 windows batched across ALL episodes (B=256)!
+        full_win_z: list[np.ndarray] = []
+        full_win_a: list[np.ndarray] = []
+        full_win_map: list[tuple[int, int]] = []
+        preds_per_ep: list[np.ndarray] = []
+        L_full = win - 1
+
+        with torch.inference_mode(), _autocast_ctx(device):
+            # Prefix passes (batched by exact prefix length L_pref)
+            pref_buckets: dict[int, list[int]] = {}
+            for ep_i, ep in enumerate(peg_eps):
+                n_steps = ep["lat"].shape[0] - 1
+                preds_per_ep.append(np.empty((n_steps, *ep["lat"].shape[1:]), dtype=np.float32))
+                l_pref = min(L_full, n_steps)
+                if l_pref > 0:
+                    pref_buckets.setdefault(l_pref, []).append(ep_i)
+                for t in range(L_full, n_steps):
+                    s = t - (win - 2)
+                    full_win_z.append(ep["lat"][s : t + 1])
+                    full_win_a.append(ep["act"][s : t + 1])
+                    full_win_map.append((ep_i, t))
+
+            for l_pref, ep_indices in pref_buckets.items():
+                for s in range(0, len(ep_indices), eval_bs):
+                    sub = ep_indices[s : s + eval_bs]
+                    zb = torch.from_numpy(np.stack([peg_eps[i]["lat"][:l_pref] for i in sub])).to(
+                        device=device, dtype=vis_dtype
+                    )
+                    ab = torch.from_numpy(np.stack([peg_eps[i]["act"][:l_pref] for i in sub])).to(
+                        device=device, dtype=torch.float32
+                    )
+                    out_np = m_free(zb, ab).float().cpu().numpy()  # (B, l_pref, C, 5, D)
+                    for b_idx, ep_i in enumerate(sub):
+                        preds_per_ep[ep_i][:l_pref] = out_np[b_idx]
+
+            # Sliding full-window passes in large GPU batches
+            n_fw = len(full_win_z)
+            for s in range(0, n_fw, eval_bs):
+                e = min(n_fw, s + eval_bs)
+                zb = torch.from_numpy(np.stack(full_win_z[s:e])).to(device=device, dtype=vis_dtype)
+                ab = torch.from_numpy(np.stack(full_win_a[s:e])).to(device=device, dtype=torch.float32)
+                out_np = m_free(zb, ab)[:, -1].float().cpu().numpy()
+                for b_idx, (ep_i, t) in enumerate(full_win_map[s:e]):
+                    preds_per_ep[ep_i][t] = out_np[b_idx]
+
+        # 4) Vectorized surprise, pixel-diff, and single-matmul linear probe scoring!
+        y_snag_list: list[np.ndarray] = []
+        sc_free_ung_list: list[np.ndarray] = []
+        sc_free_gat_list: list[np.ndarray] = []
+        sc_pix_ung_list: list[np.ndarray] = []
+        sc_pix_gat_list: list[np.ndarray] = []
+        probe_feats: list[np.ndarray] = []
+        is_jit_list: list[np.ndarray] = []
+
+        for ep_i, ep in enumerate(peg_eps):
+            lat = ep["lat"]
+            act = ep["act"]
+            snag = ep["snag"]
+            pdiff = ep["pdiff"]
+            z_hat_free = preds_per_ep[ep_i]
+            n_steps = z_hat_free.shape[0]
+            if n_steps <= 0:
+                continue
+
+            _raw_arr, cal_arr = calibrated_surprise_batch(lat[1 : n_steps + 1], z_hat_free, lat[:n_steps])
+            down_cmd = np.maximum(0.0, -act[:n_steps, 2].astype(np.float64))
+            mean_pdiff = np.mean(pdiff[:n_steps], axis=1).astype(np.float64)
+            pix_stall = 1.0 / (mean_pdiff + 1e-3)
+
+            y_snag_list.append(snag[1 : n_steps + 1])
+            sc_free_ung_list.append(cal_arr)
+            sc_free_gat_list.append(cal_arr * down_cmd)
+            sc_pix_ung_list.append(pix_stall)
+            sc_pix_gat_list.append(pix_stall * down_cmd)
+            is_jit_list.append(np.full(n_steps, bool(ep["is_jittered"]), dtype=bool))
+            if lin_probe is not None:
+                lat_g = lat.mean(axis=(1, 2))
+                probe_feats.append(
+                    np.concatenate([lat_g[:n_steps], lat_g[1 : n_steps + 1] - lat_g[:n_steps], act[:n_steps]], axis=1)
+                )
+
+        y_snag = np.concatenate(y_snag_list, axis=0) if y_snag_list else np.zeros((0,), dtype=np.int64)
+        sc_free_ungated = np.concatenate(sc_free_ung_list, axis=0) if sc_free_ung_list else np.zeros((0,), dtype=np.float64)
+        sc_free_gated = np.concatenate(sc_free_gat_list, axis=0) if sc_free_gat_list else np.zeros((0,), dtype=np.float64)
+        sc_pix_ungated = np.concatenate(sc_pix_ung_list, axis=0) if sc_pix_ung_list else np.zeros((0,), dtype=np.float64)
+        sc_pix_gated = np.concatenate(sc_pix_gat_list, axis=0) if sc_pix_gat_list else np.zeros((0,), dtype=np.float64)
+        is_jit_arr = np.concatenate(is_jit_list, axis=0) if is_jit_list else np.zeros((0,), dtype=bool)
+
+        sc_probe = None
+        if lin_probe is not None and probe_feats:
+            with torch.inference_mode():
+                x_all = torch.from_numpy(np.concatenate(probe_feats, axis=0).astype(np.float32)).to(device)
+                sc_probe = lin_probe(x_all).squeeze(-1).cpu().numpy()
+
+        p3 = float(np.mean(np.concatenate(persist_3_vals))) if persist_3_vals else float("nan")
+        m3 = float(np.mean(np.concatenate(pred_3_vals))) if pred_3_vals else float("nan")
         red3 = (p3 - m3) / max(p3, 1e-6) if not math.isnan(p3) else float("nan")
-        return {
+        has_snag = len(y_snag) > 0
+        metrics = {
             "persist_3step_l1": _safe_round(p3, 5),
             "pred_3step_l1": _safe_round(m3, 5),
             "rollout_3step_reduction_pct": _safe_round(100.0 * red3, 2),
-            "snag_auroc_free_ungated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_free_ungated)))
-            if (y_snag and n_win_free > 0)
+            "snag_auroc_free_ungated": _safe_round(compute_auroc(y_snag, sc_free_ungated))
+            if (has_snag and n_win_free > 0)
             else None,
-            "snag_auroc_free_gated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_free_gated)))
-            if (y_snag and n_win_free > 0)
+            "snag_auroc_free_gated": _safe_round(compute_auroc(y_snag, sc_free_gated))
+            if (has_snag and n_win_free > 0)
             else None,
-            "snag_auroc_pixel_ungated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_pix_ungated))) if y_snag else None,
-            "snag_auroc_pixel_gated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_pix_gated))) if y_snag else None,
-            "snag_auroc_linear_probe": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_probe))) if sc_probe else None,
-            "snag_frames_evaluated": len(y_snag),
-            "snag_positive_frames": int(sum(y_snag)),
+            "snag_auroc_pixel_ungated": _safe_round(compute_auroc(y_snag, sc_pix_ungated)) if has_snag else None,
+            "snag_auroc_pixel_gated": _safe_round(compute_auroc(y_snag, sc_pix_gated)) if has_snag else None,
+            "snag_auroc_linear_probe": _safe_round(compute_auroc(y_snag, sc_probe)) if sc_probe is not None else None,
+            "snag_frames_evaluated": int(len(y_snag)),
+            "snag_positive_frames": int(y_snag.sum()) if has_snag else 0,
         }
+        if not return_cam_strat:
+            return metrics
+        # Single-pass camera-pose stratification (zero extra forward passes!)
+        canon_mask = ~is_jit_arr
+        jit_mask = is_jit_arr
+        cam_canon_auroc = (
+            _safe_round(compute_auroc(y_snag[canon_mask], sc_free_gated[canon_mask]))
+            if (bool(np.any(canon_mask)) and n_win_free > 0)
+            else None
+        )
+        cam_jit_auroc = (
+            _safe_round(compute_auroc(y_snag[jit_mask], sc_free_gated[jit_mask]))
+            if (bool(np.any(jit_mask)) and n_win_free > 0)
+            else None
+        )
+        return metrics, cam_canon_auroc, cam_jit_auroc
 
-    val_m = _eval_split(val_recs)
+    val_m, cam_canon_auroc, cam_jit_auroc = _eval_split(val_recs, return_cam_strat=True)
     app_m = _eval_split(app_recs) if app_recs else {}
-    # Also stratify camera-pose robustness cleanly within val_unseen_code (canonical vs camera-jittered)
-    val_cam_canon = [r for r in val_recs if r.get("camera_jitter_seed") is None]
-    val_cam_jit = [r for r in val_recs if r.get("camera_jitter_seed") is not None]
-    cam_canon_m = _eval_split(val_cam_canon) if val_cam_canon else {}
-    cam_jit_m = _eval_split(val_cam_jit) if val_cam_jit else {}
 
     red_ok = (val_m["rollout_3step_reduction_pct"] or 0.0) >= 40.0
     best_val_auroc = val_m.get("snag_auroc_free_gated")
@@ -994,8 +1267,8 @@ def train_and_eval_model_2b(
         "train_windows_free": n_win_free,
         "val_clean": val_m,
         "val_appearance_ctrl": app_m,
-        "val_cam_canonical_auroc": cam_canon_m.get("snag_auroc_free_gated"),
-        "val_cam_jittered_auroc": cam_jit_m.get("snag_auroc_free_gated"),
+        "val_cam_canonical_auroc": cam_canon_auroc,
+        "val_cam_jittered_auroc": cam_jit_auroc,
         "appearance_auroc_drop": app_drop,
         "gate1_2b_verdict": "GO" if (red_ok and auroc_ok and app_ok) else "NO-GO",
     }
@@ -1093,12 +1366,14 @@ def main() -> None:
 
     expected_ep_ids = {int(r["episode_id"]) for r in manifest}
     cache_valid = False
+    ep_scalars: dict[int, dict[str, np.ndarray]] | None = None
     if cache_path.exists():
         print(f"[Gate1] Loading cached latents from {cache_path}...", flush=True)
         cache = torch.load(cache_path, weights_only=False)
         if set(cache.get("vision_latents", {}).keys()) == expected_ep_ids:
             vision_latents = cache["vision_latents"]
             pixel_diffs = cache["pixel_diffs"]
+            ep_scalars = cache.get("ep_scalars")
             code_embs = cache["code_embs"]
             d_vis = int(cache["d_vis"])
             d_llm = int(cache["d_llm"])
@@ -1107,7 +1382,7 @@ def main() -> None:
             print("[Gate1] Cache episode IDs mismatch manifest — recomputing latents cleanly.", flush=True)
 
     if not cache_valid:
-        vision_latents, pixel_diffs, d_vis = extract_multiview_vision_latents(
+        vision_latents, pixel_diffs, ep_scalars, d_vis = extract_multiview_vision_latents(
             dataset_dir=args.dataset_dir,
             manifest=manifest,
             backbone=args.vision_backbone,
@@ -1123,6 +1398,7 @@ def main() -> None:
             {
                 "vision_latents": vision_latents,
                 "pixel_diffs": pixel_diffs,
+                "ep_scalars": ep_scalars,
                 "code_embs": code_embs,
                 "d_vis": d_vis,
                 "d_llm": d_llm,
@@ -1151,6 +1427,7 @@ def main() -> None:
         d_vis=d_vis,
         device=device,
         epochs=args.epochs_2b,
+        ep_scalars=ep_scalars,
     )
 
     report = {
