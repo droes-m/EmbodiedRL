@@ -22,7 +22,14 @@ try:
 except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
-from embodied_rl.b1.vision import VALID_CLIP_MODES, transform_clip_for_mode
+VALID_CLIP_MODES = ("full", "repeat_last", "repeat_first", "shuffle_frames", "reverse_frames")
+
+
+def _transform_clip_for_mode(frames: np.ndarray, clip_mode: str, *, seed: int = 0) -> np.ndarray:
+    """Lazy wrapper around `embodied_rl.b1.vision.transform_clip_for_mode` (avoids tracking<->b1 circular import)."""
+    from embodied_rl.b1.vision import transform_clip_for_mode
+
+    return transform_clip_for_mode(frames, clip_mode, seed=seed)
 
 
 # Plan budget allocation from docs/GATE_B1_IMPLEMENTATIEPLAN.md (100 CU cap)
@@ -941,7 +948,7 @@ def _render_clip_png_cached(clip_path_str: str, mtime_ns: int, frame_spec: str, 
     with np.load(clip_path_str) as arr:
         frames = arr["frames"]  # (T, H, W, 3) uint8
     if clip_mode in VALID_CLIP_MODES and clip_mode != "full":
-        frames = transform_clip_for_mode(frames, clip_mode, seed=seed)
+        frames = _transform_clip_for_mode(frames, clip_mode, seed=seed)
 
     if frame_spec == "ghost":
         # Blend earlier frames (-70..-10 ms) with subtle cool->warm motion trail onto t=0 final frame
