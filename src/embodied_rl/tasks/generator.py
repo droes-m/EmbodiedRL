@@ -41,7 +41,6 @@ ARM3D_REACH_OBS_SCHEMA = {
     "ee_pos": "np.ndarray of shape (3,) — end-effector tip [x, y, z] position in meters",
     "ee_vel": "np.ndarray of shape (3,) — end-effector [vx, vy, vz] velocity in m/s",
     "ee_force": "np.ndarray of shape (3,) — 3D wrist contact force [fx, fy, fz] in Newtons",
-    "q": "np.ndarray of shape (4,) — 4-DoF joint angles [q1, q2, q3, q4] in radians",
     "target": "np.ndarray of shape (3,) — 3D goal [tx, ty, tz] position in meters",
     "step": "int — current control step index (0-based)",
     "dt": "float — control timestep in seconds (0.02s)",
@@ -50,9 +49,8 @@ ARM3D_REACH_OBS_SCHEMA = {
 ARM3D_PEG_OBS_SCHEMA = {
     "ee_pos": "np.ndarray of shape (3,) — peg tip [x, y, z] position in meters",
     "ee_vel": "np.ndarray of shape (3,) — peg tip [vx, vy, vz] velocity in m/s",
-    "ee_force": "np.ndarray of shape (3,) — 3D wrist contact force [fx, fy, fz] in Newtons (spikes on rim contact)",
-    "q": "np.ndarray of shape (4,) — 4-DoF joint angles [q1, q2, q3, q4] in radians",
-    "hole_pos_est": "np.ndarray of shape (3,) — noisy estimate of socket top center [hx_est, hy_est, z_top] (true XY is within ~1.2–2.0 cm)",
+    "ee_force": "np.ndarray of shape (3,) — 3D wrist contact force [fx, fy, fz] in Newtons (spikes on rim/wall contact)",
+    "hole_pos_est": "np.ndarray of shape (3,) — noisy estimate of socket RIM TOP center [hx_est, hy_est, socket_top_z=0.065] (NOT seat_z=0.032!; true XY is within hole_noise_bound)",
     "step": "int — current control step index (0-based)",
     "dt": "float — control timestep in seconds (0.02s)",
 }
@@ -116,32 +114,31 @@ def _build_prompt(
             f"holds stably (speed <= 0.12 m/s) for {hold_steps} consecutive steps."
         )
         action_desc = (
-            "list/array of 3 floats bounded in [-1.0, 1.0] representing desired 3D end-effector step "
-            "[dx, dy, dz] (scaled by 0.025 m/step into the arm's damped-IK position servo)."
+            "list/array of EXACTLY 3 floats bounded in [-1.0, 1.0] representing desired 3D Cartesian end-effector step "
+            "[dx, dy, dz] ONLY (scaled by 0.025 m/step into the arm's internal damped-IK servo; do NOT output joint angles)."
         )
         datasheet = (
-            "- Frame & gravity: 3D XYZ (+z up), internal gravity compensation active, pedestal base at [0, 0, 0.18] m.\n"
-            "- Joint limits: j1 in [-2.4, 2.4], j2 in [-2.0, 2.0], j3/j4 in [-2.7, 2.7] rad; peg kept upright (q2+q3+q4=0).\n"
-            "- Actuators: compliant position servo tracks +/-0.025 m/step (max ~1.25 m/s); actions outside [-1, 1] are clipped."
+            "- Frame & gravity: 3D XYZ (+z up), internal gravity compensation & inverse kinematics active; pedestal base at [0, 0, 0.18] m.\n"
+            "- Actuators: compliant operational-space position servo tracks +/-0.025 m/step (max ~1.25 m/s); actions outside [-1, 1] are clipped."
         )
     else:
         objective = (
             f"Control a 4-DoF 3D robot arm holding a vertical flat-bottom cylindrical peg (radius 0.015 m) to insert "
-            f"it into a tight-clearance socket on the table (rim top at z=0.065 m, seated at z<=0.032 m) "
+            f"it into a tight-clearance socket on the table (rim top at `socket_top_z = 0.065 m`, seated at `seat_z <= 0.032 m`) "
             f"and hold stably (speed <= 0.12 m/s) for {hold_steps} consecutive steps.\n"
-            f"- Important: `hole_pos_est` has XY calibration error (~1.2-2.1 cm), larger than the socket "
-            f"clearance (3-6 mm). Going straight down on `hole_pos_est` will hit the rim (detectable via "
-            f"`ee_force` and stalled `ee_pos[2]`). Use closed-loop tactile search to find the opening "
-            f"and seat the peg smoothly."
+            f"- Important: `hole_pos_est` gives the noisy RIM TOP `[hx_est, hy_est, 0.065]` — NOT the final seated goal (`z <= 0.032 m`)! "
+            f"Its XY calibration error (`hole_noise_bound` ~1.2-2.1 cm) can exceed socket clearance (3-14 mm). "
+            f"Descending below `z = 0.065 m` outside the socket hits the outer wall; descending onto the rim produces upward `ee_force[2] > 0` "
+            f"and stalls `ee_pos[2]` near `0.065 m`. Use closed-loop tactile search to locate the opening and descend to `seat_z`."
         )
         action_desc = (
-            "list/array of 3 floats bounded in [-1.0, 1.0] representing desired 3D end-effector step "
-            "[dx, dy, dz] (scaled by 0.025 m/step into the arm's compliant damped-IK position servo)."
+            "list/array of EXACTLY 3 floats bounded in [-1.0, 1.0] representing desired 3D Cartesian end-effector step "
+            "[dx, dy, dz] ONLY (scaled by 0.025 m/step into the arm's internal compliant damped-IK servo; do NOT output joint angles)."
         )
         datasheet = (
-            "- Frame & gravity: 3D XYZ (+z up), internal gravity compensation active, peg kept vertical (q2+q3+q4=0).\n"
-            "- Force sensor (`ee_force`): world-frame [fx, fy, fz] contact force on peg in Newtons ([0,0,0] in free air, +fz upward on rim hit).\n"
-            "- Actuators: compliant position servo tracks +/-0.025 m/step; actions outside [-1, 1] are clipped."
+            "- Frame & gravity: 3D XYZ (+z up), internal gravity compensation & inverse kinematics active, peg kept vertical.\n"
+            "- Force sensor (`ee_force`): world-frame [fx, fy, fz] contact force on peg in Newtons ([0,0,0] in free air; +fz upward on rim hit; lateral fx/fy or negative fz friction on side-wall contact).\n"
+            "- Actuators: compliant operational-space position servo tracks +/-0.025 m/step; actions outside [-1, 1] are clipped."
         )
 
     task_info_keys = "`target`, `dt`, `max_steps`, `hold_steps`, `success_threshold`, `stable_speed_limit`, `action_dim`, `family`"
@@ -151,7 +148,7 @@ def _build_prompt(
         task_info_keys += ", `pusher_radius`, `puck_radius`"
     elif family == "arm3d_peg_in_hole":
         task_info_keys = (
-            "`hole_pos_est`, `socket_top_z`, `seat_z`, `hole_noise_bound`, `stable_speed_limit`, "
+            "`hole_pos_est`, `socket_top_z`, `seat_z`, `peg_radius`, `hole_noise_bound`, `stable_speed_limit`, "
             "`dt`, `max_steps`, `hold_steps`, `action_dim`, `family`"
         )
 
@@ -305,9 +302,14 @@ def generate_task(
             hole_noise_xy = float(rng.uniform(0.014, 0.021))
             socket_friction = float(rng.uniform(0.15, 0.55))
         elif difficulty == "easy":
-            clearance = float(rng.uniform(0.011, 0.015))
-            hole_noise_xy = float(rng.uniform(0.008, 0.013))
+            # ~50% fit straight down and ~50% need a small 2-4mm tactile search (teaches contact search early!)
+            clearance = float(rng.uniform(0.011, 0.014))
+            hole_noise_xy = float(rng.uniform(0.012, 0.017))
             socket_friction = float(rng.uniform(0.15, 0.25))
+        elif difficulty == "medium":
+            clearance = float(rng.uniform(0.007, 0.009))
+            hole_noise_xy = float(rng.uniform(0.012, 0.016))
+            socket_friction = float(rng.uniform(0.18, 0.30))
         else:
             clearance = float(rng.uniform(0.004, 0.006))
             hole_noise_xy = float(rng.uniform(0.012, 0.017))

@@ -31,6 +31,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import gc
@@ -251,10 +252,11 @@ def _pool_quadrants_gpu(patch_tokens, *, expected_grid: int):
             f"patches, got {n_p} (multi-tubelet tensor must be sliced to its last temporal tubelet first!)"
         )
     mid = expected_grid // 2
-    grid = patch_tokens.float().view(b, expected_grid, expected_grid, d)
+    pt_f = patch_tokens.float()
+    grid = pt_f.reshape(b, expected_grid, expected_grid, d)
     return torch.stack(
         [
-            patch_tokens.float().mean(dim=1),
+            pt_f.mean(dim=1),
             grid[:, :mid, :mid].reshape(b, -1, d).mean(dim=1),
             grid[:, :mid, mid:].reshape(b, -1, d).mean(dim=1),
             grid[:, mid:, :mid].reshape(b, -1, d).mean(dim=1),
@@ -383,9 +385,21 @@ def extract_multiview_vision_latents(
 
     d_vis = 0
     t0 = time.perf_counter()
+    prefetch = 8
     with torch.inference_mode(), ThreadPoolExecutor(max_workers=4) as io_pool:
-        futures = [io_pool.submit(_load_npz_item, rec) for rec in manifest]
-        for idx, fut in enumerate(futures):
+        # Bounded sliding-window prefetch (caps host RAM to ~8 episodes instead of loading entire dataset!)
+        rec_iter = iter(manifest)
+        in_flight: deque = deque()
+        for _ in range(min(prefetch, len(manifest))):
+            in_flight.append(io_pool.submit(_load_npz_item, next(rec_iter)))
+
+        idx = 0
+        while in_flight:
+            fut = in_flight.popleft()
+            next_rec = next(rec_iter, None)
+            if next_rec is not None:
+                in_flight.append(io_pool.submit(_load_npz_item, next_rec))
+
             ep_id, cam_frames, scalars = fut.result()
             ep_scalars[ep_id] = scalars
             cam_lats: list[np.ndarray] = []
@@ -394,16 +408,18 @@ def extract_multiview_vision_latents(
                 lat_c, pdiff_c = _encode_camera_frames_and_pdiff(frames)
                 cam_lats.append(lat_c)
                 cam_pdiffs.append(pdiff_c)
+            del cam_frames
 
             ep_lat = np.stack(cam_lats, axis=1)  # (T, C, 5, D) fp16
             d_vis = int(ep_lat.shape[-1])
             vision_latents[ep_id] = ep_lat
             pixel_diffs[ep_id] = np.stack(cam_pdiffs, axis=1)  # (T-1, C)
 
-            if (idx + 1) % 50 == 0 or idx + 1 == len(manifest):
+            idx += 1
+            if idx % 50 == 0 or idx == len(manifest):
                 el = time.perf_counter() - t0
                 print(
-                    f"[Gate1/Vision] encoded {idx+1}/{len(manifest)} episodes (C={len(cameras)}, D={d_vis}, {el:.1f}s)",
+                    f"[Gate1/Vision] encoded {idx}/{len(manifest)} episodes (C={len(cameras)}, D={d_vis}, {el:.1f}s)",
                     flush=True,
                 )
 
@@ -481,7 +497,11 @@ def extract_code_embeddings(
                 truncation=True,
                 max_length=max_code_tokens,
             ).to(device)
-            hidden_all = backbone(**enc).last_hidden_state  # (B, L_max, D)
+            hidden_all = backbone(
+                input_ids=enc["input_ids"],
+                attention_mask=enc["attention_mask"],
+                use_cache=False,
+            ).last_hidden_state  # (B, L_max, D)
             lengths = enc["attention_mask"].sum(dim=1).tolist()
             d_llm = int(hidden_all.shape[-1])
             for b, (h, _p) in enumerate(batch):
@@ -674,11 +694,12 @@ def _train_model_2a_once(
 
             with _autocast_ctx(device):
                 z_hat, out = model(z0_in, ch, fm)
-                loss_lat = F.smooth_l1_loss(z_hat, zt_tgt)
-                loss_succ = F.binary_cross_entropy_with_logits(out[:, 0], sy)
-                loss_snag = F.binary_cross_entropy_with_logits(out[:, 1], sn)
-                loss_rew = F.smooth_l1_loss(out[:, 2], rw)
-                loss = loss_lat + 0.25 * loss_succ + 0.15 * loss_snag + 0.20 * loss_rew
+            # Compute losses in fp32 outside autocast to preserve fine latent-delta gradients
+            loss_lat = F.smooth_l1_loss(z_hat.float(), zt_tgt.float())
+            loss_succ = F.binary_cross_entropy_with_logits(out[:, 0].float(), sy)
+            loss_snag = F.binary_cross_entropy_with_logits(out[:, 1].float(), sn)
+            loss_rew = F.smooth_l1_loss(out[:, 2].float(), rw)
+            loss = loss_lat + 0.25 * loss_succ + 0.15 * loss_snag + 0.20 * loss_rew
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -822,10 +843,10 @@ def build_model_2b(d_vis: int, act_dim: int = 4, hidden_dim: int = 384, max_len:
             super().__init__()
             self.view_in = nn.Linear(5 * d_vis + act_dim, hidden_dim)
             self.time_emb = nn.Embedding(max_len, hidden_dim)
-            # Precompute causal mask & time indices once (avoids ~112k per-forward allocations!)
+            # Precompute boolean causal mask & time indices once (bool avoids fp32/bf16 mismatch under autocast!)
             self.register_buffer(
                 "causal_mask",
-                nn.Transformer.generate_square_subsequent_mask(max_len),
+                torch.triu(torch.ones(max_len, max_len, dtype=torch.bool), diagonal=1),
                 persistent=False,
             )
             self.register_buffer("time_ids", torch.arange(max_len, dtype=torch.long), persistent=False)
@@ -854,7 +875,7 @@ def build_model_2b(d_vis: int, act_dim: int = 4, hidden_dim: int = 384, max_len:
                 mask = self.causal_mask[:L, :L]
             else:
                 t_ids = torch.arange(L, device=z_seq.device) % self.time_emb.num_embeddings
-                mask = nn.Transformer.generate_square_subsequent_mask(L, device=z_seq.device)
+                mask = torch.triu(torch.ones(L, L, dtype=torch.bool, device=z_seq.device), diagonal=1)
             h = h + self.time_emb(t_ids).view(1, L, 1, -1)
             # Causal temporal pass per camera stream (B*C, L, H)
             hc = h.permute(0, 2, 1, 3).reshape(B * C, L, -1)
@@ -960,15 +981,19 @@ def _train_model_2b_variant(
 
             with _autocast_ctx(device):
                 z_pred1 = model(zw[:, :-1], aw)
-                loss_1 = F.l1_loss(z_pred1, zw[:, 1:])
-
                 cur = zw[:, :1]
-                roll_losses = []
+                roll_preds = []
                 for k in range(min(3, aw.shape[1])):
                     nxt = model(cur, aw[:, : k + 1])[:, -1:]
-                    roll_losses.append(F.l1_loss(nxt, zw[:, k + 1 : k + 2]))
+                    roll_preds.append(nxt)
                     cur = torch.cat([cur, nxt], dim=1)
-                loss = loss_1 + sum(roll_losses) / max(len(roll_losses), 1)
+            # Compute L1 losses in fp32 outside autocast to prevent 7-bit bf16 gradient quantization
+            zw_f = zw.float()
+            loss_1 = F.l1_loss(z_pred1.float(), zw_f[:, 1:])
+            roll_losses = [
+                F.l1_loss(pred.float(), zw_f[:, k + 1 : k + 2]) for k, pred in enumerate(roll_preds)
+            ]
+            loss = loss_1 + sum(roll_losses) / max(len(roll_losses), 1)
 
             opt.zero_grad(set_to_none=True)
             loss.backward()

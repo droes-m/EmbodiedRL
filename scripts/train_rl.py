@@ -30,7 +30,12 @@ from embodied_rl.eval.evaluator import (
     format_simulator_feedback,
     probe_controller,
 )
-from embodied_rl.sandbox import extract_code, parse_code_intent, validate_controller_code
+from embodied_rl.sandbox import (
+    extract_code,
+    has_unclosed_code_fence,
+    parse_code_intent,
+    validate_controller_code,
+)
 from embodied_rl.tasks import generate_task
 from embodied_rl.tracking import record_and_render_gif
 from embodied_rl.train import CompletionSample, GRPOConfig, PolicyBackend, create_trainer
@@ -96,13 +101,17 @@ def _is_sandbox_infra_warning(error_type: str | None, error_message: str | None)
 
 
 def _write_live_sync_archive(run_dir: Path, archive_path: Path) -> None:
-    """Pack only lightweight dashboard files (metrics, best_controller, eval_media GIFs) for 15s live sync."""
+    """Pack lightweight dashboard & val forensic files atomically for 15s live sync."""
     tmp_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
+
+    def _skip_tmp(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        return None if tarinfo.name.endswith(".tmp") else tarinfo
+
     with tarfile.open(tmp_path, "w:gz", compresslevel=1) as tf:
-        for rel in ("config.yaml", "metrics.jsonl", "best_controller.json", "eval_media"):
+        for rel in ("config.yaml", "metrics.jsonl", "val_rollouts.jsonl", "best_controller.json", "eval_media"):
             p = run_dir / rel
             if p.exists():
-                tf.add(p, arcname=f"{run_dir.name}/{rel}")
+                tf.add(p, arcname=f"{run_dir.name}/{rel}", filter=_skip_tmp)
     os.replace(tmp_path, archive_path)
 
 
@@ -115,21 +124,32 @@ class _AsyncLiveSync:
         self._pool = ThreadPoolExecutor(max_workers=1) if archive_path is not None else None
         self._future = None
 
+    def _safe_write(self) -> None:
+        assert self._archive_path is not None
+        try:
+            _write_live_sync_archive(self._run_dir, self._archive_path)
+        except OSError as exc:
+            print(f"  [LiveSync] skipped archive due to transient IO error: {exc}", flush=True)
+
     def trigger(self) -> None:
         if self._pool is None or self._archive_path is None:
             return
-        if self._future is not None and not self._future.done():
-            return
-        self._future = self._pool.submit(_write_live_sync_archive, self._run_dir, self._archive_path)
+        if self._future is not None:
+            if not self._future.done():
+                return
+            exc = self._future.exception()
+            if exc is not None:
+                print(f"  [LiveSync] previous background sync error: {exc}", flush=True)
+        self._future = self._pool.submit(self._safe_write)
 
     def flush(self) -> None:
         if self._future is not None:
             try:
                 self._future.result()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"  [LiveSync] flush warning: {exc}", flush=True)
         if self._archive_path is not None:
-            _write_live_sync_archive(self._run_dir, self._archive_path)
+            self._safe_write()
         if self._pool is not None:
             self._pool.shutdown(wait=True)
 
@@ -152,7 +172,11 @@ def rollout_tasks(
     )
     # Merge Turn-1 eval + probe into ONE parallel wave (preserves strict RHO-REaaS disjoint seed isolation!)
     if turns >= 2:
-        ast_ok = [validate_controller_code(extract_code(s1.completion_text))[0] for s1 in t1_samples]
+        ast_ok = [
+            (not has_unclosed_code_fence(s1.completion_text))
+            and validate_controller_code(extract_code(s1.completion_text))[0]
+            for s1 in t1_samples
+        ]
         jobs: list[tuple[str, int]] = [("eval", i) for i in range(len(specs))]
         jobs.extend(("probe", i) for i in range(len(specs)) if ast_ok[i])
 
@@ -324,15 +348,16 @@ def run_validation(
     max_tokens: int,
     trace_points: int = 4,
     render_gifs: bool = True,
+    val_temperature: float = 0.6,
 ) -> dict:
-    """Evaluate greedy policy on fixed held-out validation tasks and render 2D GIFs."""
+    """Evaluate policy on fixed held-out validation tasks (sampled to avoid correlated prompt cliffs) and render GIFs."""
     records = rollout_tasks(
         trainer,
         val_tasks,
         turns=turns,
         reward_mode=reward_mode,
         max_tokens=max_tokens,
-        temperature=0.0,
+        temperature=val_temperature,
         trace_points=trace_points,
     )
     rewards: list[float] = []
@@ -340,48 +365,72 @@ def run_validation(
     valids: list[float] = []
     t1_rewards: list[float] = []
     repairs: list[float] = []
+    val_err_counts: collections.Counter[str] = collections.Counter()
+    fam_buckets: dict[str, dict[str, list[float]]] = {}
 
     manifest_path = run_dir / "eval_media" / "manifest.jsonl"
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    val_rollouts_path = run_dir / "val_rollouts.jsonl"
 
     gif_jobs: list[tuple[int, object, str, Path, str]] = []
-    for idx, rec in enumerate(records):
-        spec = rec["spec"]
-        ev1 = rec["turn1_eval"]
-        ev = rec["final_eval"]
-        # In multi-turn val, report best achieved across turns (turn 1 if solved, else max(t1, t2))
-        best_ev = ev if ev.mean_reward >= ev1.mean_reward else ev1
-        rewards.append(best_ev.mean_reward)
-        successes.append(best_ev.success_rate)
-        valids.append(1.0 if best_ev.valid else 0.0)
-        t1_rewards.append(ev1.mean_reward)
-        repairs.append(1.0 if rec["repaired"] else 0.0)
+    with val_rollouts_path.open("a") as vrf:
+        for idx, rec in enumerate(records):
+            spec = rec["spec"]
+            ev1 = rec["turn1_eval"]
+            ev = rec["final_eval"]
+            # In multi-turn val, report best achieved across turns (turn 1 if solved, else max(t1, t2))
+            best_ev = ev if ev.mean_reward >= ev1.mean_reward else ev1
+            rewards.append(best_ev.mean_reward)
+            successes.append(best_ev.success_rate)
+            valids.append(1.0 if best_ev.valid else 0.0)
+            t1_rewards.append(ev1.mean_reward)
+            repairs.append(1.0 if rec["repaired"] else 0.0)
 
-        if render_gifs and idx < 2 and best_ev.valid:
-            gif_name = f"step{step:04d}_{spec.task_id}.gif"
-            gif_path = run_dir / "eval_media" / gif_name
-            gif_jobs.append((idx, spec, rec["best_code_text"], gif_path, gif_name))
+            fb = fam_buckets.setdefault(spec.family, {"r": [], "s": [], "v": []})
+            fb["r"].append(best_ev.mean_reward)
+            fb["s"].append(best_ev.success_rate)
+            fb["v"].append(1.0 if best_ev.valid else 0.0)
+            if not best_ev.valid:
+                val_err_counts[_extract_error_label(best_ev.error_type, best_ev.error_message)] += 1
+
+            vrf.write(
+                json.dumps(
+                    {
+                        "step": step,
+                        "task_id": spec.task_id,
+                        "family": spec.family,
+                        "valid": best_ev.valid,
+                        "reward": best_ev.mean_reward,
+                        "success_rate": best_ev.success_rate,
+                        "t1_reward": ev1.mean_reward,
+                        "turns_used": len(rec["turn_samples"]),
+                        "tokens": sum(len(ts.completion_ids) for ts in rec["turn_samples"]),
+                        "error_type": best_ev.error_type,
+                        "error_message": (best_ev.error_message or "")[:200] if not best_ev.valid else None,
+                    }
+                )
+                + "\n"
+            )
+
+            if render_gifs and idx < 2 and best_ev.valid:
+                gif_name = f"step{step:04d}_{spec.task_id}.gif"
+                gif_path = run_dir / "eval_media" / gif_name
+                gif_jobs.append((idx, spec, rec["best_code_text"], gif_path, gif_name))
 
     if gif_jobs:
         if hasattr(trainer, "sleep_vllm"):
             trainer.sleep_vllm()
-        metas = _parallel_map(
-            lambda j: (
-                j[1],
-                j[4],
-                record_and_render_gif(
-                    j[2],
-                    j[1],
-                    j[1].eval_seeds[0],
-                    j[3],
-                    title=f"s{step} {j[1].family}",
-                    reward_mode=reward_mode,
-                ),
-            ),
-            gif_jobs,
-        )
+        # Render <=2 GIFs sequentially on the main thread (MuJoCo's global EGL_DISPLAY/CGL is NOT thread-safe!)
         with manifest_path.open("a") as mf:
-            for spec, gif_name, meta in metas:
+            for _idx, spec, code_text, gif_path, gif_name in gif_jobs:
+                meta = record_and_render_gif(
+                    code_text,
+                    spec,
+                    spec.eval_seeds[0],
+                    gif_path,
+                    title=f"s{step} {spec.family}",
+                    reward_mode=reward_mode,
+                )
                 if meta.get("gif"):
                     mf.write(
                         json.dumps(
@@ -397,10 +446,20 @@ def run_validation(
                     )
 
     n = max(len(records), 1)
+    val_by_family = {
+        fam: {
+            "reward": round(sum(vals["r"]) / max(len(vals["r"]), 1), 4),
+            "success_rate": round(sum(vals["s"]) / max(len(vals["s"]), 1), 4),
+            "valid_rate": round(sum(vals["v"]) / max(len(vals["v"]), 1), 4),
+        }
+        for fam, vals in fam_buckets.items()
+    }
     out = {
         "val_mean_reward": round(sum(rewards) / n, 4),
         "val_success_rate": round(sum(successes) / n, 4),
         "val_valid_rate": round(sum(valids) / n, 4),
+        "val_by_family": val_by_family,
+        "val_error_counts": dict(val_err_counts),
     }
     if turns >= 2:
         out["val_t1_reward"] = round(sum(t1_rewards) / n, 4)
@@ -457,8 +516,9 @@ def main() -> None:
     parser.add_argument(
         "--curriculum",
         action="store_true",
-        help="Auto-curriculum for arm3d_peg_in_hole (starts easy 11-15mm clearance -> promotes to standard 4-6mm).",
+        help="Auto-curriculum for arm3d_peg_in_hole (easy 11-14mm -> medium 7-9mm -> standard 4-6mm, gated on success).",
     )
+    parser.add_argument("--val-temp", type=float, default=0.6, help="Sampling temperature for validation (0.6 de-correlates identical prompts).")
     parser.add_argument("--trace-points", type=int, default=4, help="Number of trajectory checkpoints in simulator feedback (0 disables).")
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--group-size", type=int, default=4)
@@ -560,6 +620,7 @@ def main() -> None:
         reward_mode=args.reward_mode,
         max_tokens=args.max_tokens,
         trace_points=args.trace_points,
+        val_temperature=args.val_temp,
     )
     t1_extra = (
         f" (t1={val0['val_t1_reward']:.3f}, repair={100*val0['val_repair_rate']:.0f}%)"
@@ -589,253 +650,263 @@ def main() -> None:
     peg_difficulty = "easy" if args.curriculum else "standard"
     peg_recent_succ: collections.deque[float] = collections.deque(maxlen=3)
 
-    for step in range(1, total_steps + 1):
-        t_step = time.perf_counter()
-        cur_family = families[(step - 1) % len(families)]
-        cur_diff = peg_difficulty if cur_family == "arm3d_peg_in_hole" else "standard"
-        spec = generate_task(
-            cur_family,
-            seed=args.seed + step * 17,
-            split="train",
-            k_eval_seeds=3,
-            difficulty=cur_diff,
-            enable_probe_mode=enable_probe_mode,
-        )
+    try:
+        for step in range(1, total_steps + 1):
+            t_step = time.perf_counter()
+            cur_family = families[(step - 1) % len(families)]
+            cur_diff = peg_difficulty if cur_family == "arm3d_peg_in_hole" else "standard"
+            spec = generate_task(
+                cur_family,
+                seed=args.seed + step * 17,
+                split="train",
+                k_eval_seeds=3,
+                difficulty=cur_diff,
+                enable_probe_mode=enable_probe_mode,
+            )
 
-        records = rollout_tasks(
-            trainer,
-            [spec] * args.group_size,
-            turns=args.turns,
-            reward_mode=args.reward_mode,
-            max_tokens=args.max_tokens,
-            temperature=cfg.temperature,
-            trace_points=args.trace_points,
-        )
+            records = rollout_tasks(
+                trainer,
+                [spec] * args.group_size,
+                turns=args.turns,
+                reward_mode=args.reward_mode,
+                max_tokens=args.max_tokens,
+                temperature=cfg.temperature,
+                trace_points=args.trace_points,
+            )
 
-        samples: list[CompletionSample] = []
-        t1_penalized_rewards: list[float] = []
-        t2_penalized_rewards: list[float | None] = []
-        raw_rewards: list[float] = []
-        t1_rewards: list[float] = []
-        t1_valids: list[float] = []
-        valids: list[float] = []
-        succs: list[float] = []
-        repairs: list[float] = []
-        truncated_flags: list[float] = []
-        tok_counts: list[int] = []
-        step_err_counts: collections.Counter[str] = collections.Counter()
-        step_sandbox_warns: list[str] = []
+            samples: list[CompletionSample] = []
+            t1_penalized_rewards: list[float] = []
+            t2_penalized_rewards: list[float | None] = []
+            raw_rewards: list[float] = []
+            t1_rewards: list[float] = []
+            t1_valids: list[float] = []
+            valids: list[float] = []
+            succs: list[float] = []
+            repairs: list[float] = []
+            truncated_flags: list[float] = []
+            tok_counts: list[int] = []
+            step_err_counts: collections.Counter[str] = collections.Counter()
+            step_sandbox_warns: list[str] = []
 
-        with rollouts_path.open("a") as rf:
-            for idx, rec in enumerate(records):
-                sample: CompletionSample = rec["final_sample"]
-                ev1 = rec["turn1_eval"]
-                ev2 = rec["turn2_eval"]
-                ev_final = rec["final_eval"]
-                t1_toks = len(rec["turn1_sample"].completion_ids)
-                t2_toks = len(rec["turn2_sample"].completion_ids) if rec["turn2_sample"] is not None else 0
-                n_assistant_toks = sum(len(ts.completion_ids) for ts in rec["turn_samples"])
-                tok_counts.append(n_assistant_toks)
-                is_trunc = sample.loop_stopped or any(
-                    len(ts.completion_ids) >= args.max_tokens - 2 for ts in rec["turn_samples"]
-                )
-                truncated_flags.append(1.0 if is_trunc else 0.0)
+            with rollouts_path.open("a") as rf:
+                for idx, rec in enumerate(records):
+                    sample: CompletionSample = rec["final_sample"]
+                    ev1 = rec["turn1_eval"]
+                    ev2 = rec["turn2_eval"]
+                    ev_final = rec["final_eval"]
+                    t1_toks = len(rec["turn1_sample"].completion_ids)
+                    post_t1_samples = rec["turn_samples"][1:]
+                    t2_toks = max((len(ts.completion_ids) for ts in post_t1_samples), default=0)
+                    n_assistant_toks = sum(len(ts.completion_ids) for ts in rec["turn_samples"])
+                    tok_counts.append(n_assistant_toks)
+                    is_trunc = sample.loop_stopped or any(
+                        len(ts.completion_ids) >= args.max_tokens - 2 for ts in rec["turn_samples"]
+                    )
+                    truncated_flags.append(1.0 if is_trunc else 0.0)
 
-                # Independent per-turn DAPO soft overlong penalty (prevents Turn 2 verbosity penalizing Turn 1)
-                r1_pen = apply_soft_overlong_penalty(
-                    ev1.mean_reward,
-                    valid=ev1.valid,
-                    num_tokens=t1_toks,
-                    free_tokens=args.free_tokens,
-                    max_tokens=args.max_tokens,
-                    max_penalty=args.length_penalty,
-                )
-                r2_pen: float | None = None
-                if args.turns >= 2 and ev2 is not None:
-                    r2_pen = apply_soft_overlong_penalty(
-                        ev2.mean_reward,
-                        valid=ev2.valid,
-                        num_tokens=t2_toks,
+                    # Independent per-turn DAPO soft overlong penalty across Turn 1 AND max(Turns 2..T)
+                    r1_pen = apply_soft_overlong_penalty(
+                        ev1.mean_reward,
+                        valid=ev1.valid,
+                        num_tokens=t1_toks,
                         free_tokens=args.free_tokens,
                         max_tokens=args.max_tokens,
                         max_penalty=args.length_penalty,
                     )
+                    r2_pen: float | None = None
+                    if args.turns >= 2 and ev2 is not None:
+                        r2_pen = apply_soft_overlong_penalty(
+                            ev2.mean_reward,
+                            valid=ev2.valid,
+                            num_tokens=t2_toks,
+                            free_tokens=args.free_tokens,
+                            max_tokens=args.max_tokens,
+                            max_penalty=args.length_penalty,
+                        )
 
-                samples.append(sample)
-                t1_penalized_rewards.append(r1_pen)
-                t2_penalized_rewards.append(r2_pen)
-                raw_rewards.append(ev_final.mean_reward)
-                t1_rewards.append(ev1.mean_reward)
-                t1_valids.append(1.0 if ev1.valid else 0.0)
-                valids.append(1.0 if ev_final.valid else 0.0)
-                succs.append(ev_final.success_rate)
-                repairs.append(1.0 if rec["repaired"] else 0.0)
-                if not ev_final.valid:
-                    lbl = _extract_error_label(ev_final.error_type, ev_final.error_message)
-                    step_err_counts[lbl] += 1
-                    if _is_sandbox_infra_warning(ev_final.error_type, ev_final.error_message):
-                        warn_msg = f"{lbl}: {(ev_final.error_message or '')[:140]}"
+                    samples.append(sample)
+                    t1_penalized_rewards.append(r1_pen)
+                    t2_penalized_rewards.append(r2_pen)
+                    raw_rewards.append(ev_final.mean_reward)
+                    t1_rewards.append(ev1.mean_reward)
+                    t1_valids.append(1.0 if ev1.valid else 0.0)
+                    valids.append(1.0 if ev_final.valid else 0.0)
+                    succs.append(ev_final.success_rate)
+                    repairs.append(1.0 if rec["repaired"] else 0.0)
+                    if not ev_final.valid:
+                        lbl = _extract_error_label(ev_final.error_type, ev_final.error_message)
+                        step_err_counts[lbl] += 1
+                        if _is_sandbox_infra_warning(ev_final.error_type, ev_final.error_message):
+                            warn_msg = f"{lbl}: {(ev_final.error_message or '')[:140]}"
+                            if warn_msg not in step_sandbox_warns:
+                                step_sandbox_warns.append(warn_msg)
+                    elif not ev1.valid and _is_sandbox_infra_warning(ev1.error_type, ev1.error_message):
+                        lbl = _extract_error_label(ev1.error_type, ev1.error_message)
+                        warn_msg = f"[t1] {lbl}: {(ev1.error_message or '')[:140]}"
                         if warn_msg not in step_sandbox_warns:
                             step_sandbox_warns.append(warn_msg)
-                elif not ev1.valid and _is_sandbox_infra_warning(ev1.error_type, ev1.error_message):
-                    lbl = _extract_error_label(ev1.error_type, ev1.error_message)
-                    warn_msg = f"[t1] {lbl}: {(ev1.error_message or '')[:140]}"
-                    if warn_msg not in step_sandbox_warns:
-                        step_sandbox_warns.append(warn_msg)
 
-                rf.write(
-                    json.dumps(
-                        {
-                            "step": step,
-                            "task_id": spec.task_id,
-                            "difficulty": cur_diff,
-                            "sample_idx": idx,
-                            "turns_used": len(rec["turn_samples"]),
-                            "probes_used": rec.get("probes_used", 0),
-                            "t1_valid": ev1.valid,
-                            "t1_reward": ev1.mean_reward,
-                            "t1_penalized_reward": r1_pen,
-                            "t1_error": ev1.error_type,
-                            "valid": ev_final.valid,
-                            "raw_reward": ev_final.mean_reward,
-                            "reward": r2_pen if r2_pen is not None else r1_pen,
-                            "repaired": rec["repaired"],
-                            "success_rate": ev_final.success_rate,
-                            "error_type": ev_final.error_type,
-                            "error_message": ev_final.error_message,
-                            "t1_tokens": t1_toks,
-                            "t2_tokens": t2_toks,
-                            "tokens": n_assistant_toks,
-                            "truncated": is_trunc,
-                            "loop_stopped": sample.loop_stopped,
-                            "feedback": rec["feedback"],
-                            "turn1_completion": rec["turn1_sample"].completion_text,
-                            "turn2_completion": (
-                                rec["turn2_sample"].completion_text if rec["turn2_sample"] is not None else None
-                            ),
-                            "completion": rec["best_code_text"],
-                        }
-                    )
-                    + "\n"
-                )
-                best_ev = ev_final if ev_final.mean_reward >= ev1.mean_reward else ev1
-                if best_ev.valid and best_ev.mean_reward > best_reward:
-                    best_reward = best_ev.mean_reward
-                    (run_dir / "best_controller.json").write_text(
+                    rf.write(
                         json.dumps(
                             {
                                 "step": step,
                                 "task_id": spec.task_id,
-                                "reward": best_ev.mean_reward,
-                                "success_rate": best_ev.success_rate,
-                                "code": extract_code(rec["best_code_text"]),
-                            },
-                            indent=2,
+                                "difficulty": cur_diff,
+                                "sample_idx": idx,
+                                "turns_used": len(rec["turn_samples"]),
+                                "probes_used": rec.get("probes_used", 0),
+                                "t1_valid": ev1.valid,
+                                "t1_reward": ev1.mean_reward,
+                                "t1_penalized_reward": r1_pen,
+                                "t1_error": ev1.error_type,
+                                "valid": ev_final.valid,
+                                "raw_reward": ev_final.mean_reward,
+                                "reward": r2_pen if r2_pen is not None else r1_pen,
+                                "repaired": rec["repaired"],
+                                "success_rate": ev_final.success_rate,
+                                "error_type": ev_final.error_type,
+                                "error_message": ev_final.error_message,
+                                "t1_tokens": t1_toks,
+                                "t2_tokens": t2_toks,
+                                "tokens": n_assistant_toks,
+                                "truncated": is_trunc,
+                                "loop_stopped": sample.loop_stopped,
+                                "feedback": rec["feedback"],
+                                "turn1_completion": rec["turn1_sample"].completion_text,
+                                "turn2_completion": (
+                                    rec["turn2_sample"].completion_text if rec["turn2_sample"] is not None else None
+                                ),
+                                "completion": rec["best_code_text"],
+                            }
                         )
+                        + "\n"
                     )
+                    best_ev = ev_final if ev_final.mean_reward >= ev1.mean_reward else ev1
+                    if best_ev.valid and best_ev.mean_reward > best_reward:
+                        best_reward = best_ev.mean_reward
+                        best_path = run_dir / "best_controller.json"
+                        best_tmp = run_dir / "best_controller.json.tmp"
+                        best_tmp.write_text(
+                            json.dumps(
+                                {
+                                    "step": step,
+                                    "task_id": spec.task_id,
+                                    "reward": best_ev.mean_reward,
+                                    "success_rate": best_ev.success_rate,
+                                    "code": extract_code(rec["best_code_text"]),
+                                },
+                                indent=2,
+                            )
+                        )
+                        os.replace(best_tmp, best_path)
 
-        step_metrics = trainer.update_step(
-            samples,
-            t1_penalized_rewards,
-            turn2_rewards=t2_penalized_rewards if args.turns >= 2 else None,
-        )
-        step_s = time.perf_counter() - t_step
-
-        row = {
-            "step": step,
-            "task_id": spec.task_id,
-            "raw_mean_reward": round(sum(raw_rewards) / len(raw_rewards), 4),
-            "mean_reward": round(step_metrics.mean_reward, 4),
-            "max_reward": round(max(raw_rewards), 4),
-            "reward_std": round(step_metrics.reward_std, 4),
-            "t1_valid_rate": round(sum(t1_valids) / len(t1_valids), 4),
-            "t1_mean_reward": round(sum(t1_rewards) / len(t1_rewards), 4),
-            "valid_rate": round(sum(valids) / len(valids), 4),
-            "success_rate": round(sum(succs) / len(succs), 4),
-            "repair_rate": round(sum(repairs) / len(repairs), 4),
-            "mean_tokens": round(sum(tok_counts) / max(len(tok_counts), 1), 1),
-            "max_tokens_seen": max(tok_counts) if tok_counts else 0,
-            "truncated_rate": round(sum(truncated_flags) / max(len(truncated_flags), 1), 4),
-            "skipped": step_metrics.skipped,
-            "loss": round(step_metrics.loss, 6),
-            "kl": round(step_metrics.kl, 6),
-            "grad_norm": round(step_metrics.grad_norm, 6),
-            "weight_delta_l2": round(step_metrics.weight_delta_l2, 6),
-            "tokens_generated": step_metrics.tokens_generated,
-            "gen_tok_per_s": round(step_metrics.gen_tok_per_s, 1),
-            "backward_seconds": round(step_metrics.backward_seconds, 2),
-            "step_seconds": round(step_s, 2),
-            "peak_metal_gb": round(step_metrics.peak_metal_gb, 3),
-            "active_metal_gb": round(step_metrics.active_metal_gb, 3),
-            "error_counts": dict(step_err_counts),
-            "sandbox_warnings": step_sandbox_warns[:3],
-        }
-
-        if args.curriculum and cur_family == "arm3d_peg_in_hole" and peg_difficulty == "easy":
-            peg_recent_succ.append(row["success_rate"])
-            rolling_succ = sum(peg_recent_succ) / len(peg_recent_succ)
-            if (len(peg_recent_succ) >= 2 and rolling_succ >= 0.25) or step >= max(4, int(0.45 * total_steps)):
-                peg_difficulty = "standard"
-                print(
-                    f"  [Curriculum] Promoted arm3d_peg_in_hole: easy -> standard "
-                    f"(step={step}, rolling_succ={100*rolling_succ:.0f}%)",
-                    flush=True,
-                )
-
-        if step % args.eval_every == 0 or step == total_steps:
-            val_metrics = run_validation(
-                trainer,
-                val_tasks,
-                step=step,
-                run_dir=run_dir,
-                turns=args.turns,
-                reward_mode=args.reward_mode,
-                max_tokens=args.max_tokens,
-                trace_points=args.trace_points,
+            step_metrics = trainer.update_step(
+                samples,
+                t1_penalized_rewards,
+                turn2_rewards=t2_penalized_rewards if args.turns >= 2 else None,
             )
-            row.update(val_metrics)
-            trainer.save_adapters(run_dir / "checkpoints" / f"step_{step:04d}.safetensors")
+            step_s = time.perf_counter() - t_step
 
-        with metrics_path.open("a") as mf:
-            mf.write(json.dumps(row) + "\n")
+            row = {
+                "step": step,
+                "task_id": spec.task_id,
+                "difficulty": cur_diff,
+                "raw_mean_reward": round(sum(raw_rewards) / len(raw_rewards), 4),
+                "mean_reward": round(step_metrics.mean_reward, 4),
+                "max_reward": round(max(raw_rewards), 4),
+                "reward_std": round(step_metrics.reward_std, 4),
+                "t1_valid_rate": round(sum(t1_valids) / len(t1_valids), 4),
+                "t1_mean_reward": round(sum(t1_rewards) / len(t1_rewards), 4),
+                "valid_rate": round(sum(valids) / len(valids), 4),
+                "success_rate": round(sum(succs) / len(succs), 4),
+                "repair_rate": round(sum(repairs) / len(repairs), 4),
+                "mean_tokens": round(sum(tok_counts) / max(len(tok_counts), 1), 1),
+                "max_tokens_seen": max(tok_counts) if tok_counts else 0,
+                "truncated_rate": round(sum(truncated_flags) / max(len(truncated_flags), 1), 4),
+                "skipped": step_metrics.skipped,
+                "loss": round(step_metrics.loss, 6),
+                "kl": round(step_metrics.kl, 6),
+                "grad_norm": round(step_metrics.grad_norm, 6),
+                "weight_delta_l2": round(step_metrics.weight_delta_l2, 6),
+                "tokens_generated": step_metrics.tokens_generated,
+                "gen_tok_per_s": round(step_metrics.gen_tok_per_s, 1),
+                "backward_seconds": round(step_metrics.backward_seconds, 2),
+                "step_seconds": round(step_s, 2),
+                "peak_metal_gb": round(step_metrics.peak_metal_gb, 3),
+                "active_metal_gb": round(step_metrics.active_metal_gb, 3),
+                "error_counts": dict(step_err_counts),
+                "sandbox_warnings": step_sandbox_warns[:3],
+            }
 
-        live_sync.trigger()
+            # Strictly mastery-gated 3-tier curriculum (easy -> medium -> standard; never blind step-count promotion!)
+            if args.curriculum and cur_family == "arm3d_peg_in_hole" and peg_difficulty in ("easy", "medium"):
+                peg_recent_succ.append(row["success_rate"])
+                rolling_succ = sum(peg_recent_succ) / len(peg_recent_succ)
+                if len(peg_recent_succ) >= 2 and rolling_succ >= 0.35:
+                    next_diff = "medium" if peg_difficulty == "easy" else "standard"
+                    print(
+                        f"  [Curriculum] Promoted arm3d_peg_in_hole: {peg_difficulty} -> {next_diff} "
+                        f"(step={step}, rolling_succ={100*rolling_succ:.0f}%)",
+                        flush=True,
+                    )
+                    peg_difficulty = next_diff
+                    peg_recent_succ.clear()
 
-        if args.checkpoint_archive is not None and (step % args.eval_every == 0 or step == total_steps):
-            _write_atomic_archive(run_dir, args.checkpoint_archive)
+            if step % args.eval_every == 0 or step == total_steps:
+                val_metrics = run_validation(
+                    trainer,
+                    val_tasks,
+                    step=step,
+                    run_dir=run_dir,
+                    turns=args.turns,
+                    reward_mode=args.reward_mode,
+                    max_tokens=args.max_tokens,
+                    trace_points=args.trace_points,
+                    val_temperature=args.val_temp,
+                )
+                row.update(val_metrics)
+                trainer.save_adapters(run_dir / "checkpoints" / f"step_{step:04d}.safetensors")
 
-        val_str = (
-            f" | val_r={row['val_mean_reward']:.3f} val_succ={100*row['val_success_rate']:.0f}%"
-            if "val_mean_reward" in row
-            else ""
-        )
-        mt_str = (
-            f" t1v={100*row['t1_valid_rate']:3.0f}% rep={100*row['repair_rate']:3.0f}%"
-            if args.turns >= 2
-            else ""
-        )
-        err_str = ""
-        if step_err_counts:
-            top_errs = ",".join(f"{k}:{v}" for k, v in step_err_counts.most_common(3))
-            err_str = f" errs={{{top_errs}}}"
-        print(
-            f"[Step {step:3d}/{total_steps}] r={row['mean_reward']:6.3f} (max={row['max_reward']:6.3f}) "
-            f"valid={100*row['valid_rate']:3.0f}%{mt_str} trunc={100*row['truncated_rate']:3.0f}% "
-            f"tok={row['mean_tokens']:5.0f} skip={int(row['skipped'])} "
-            f"kl={row['kl']:.4f} gn={row['grad_norm']:.3f} "
-            f"{row['gen_tok_per_s']:.1f}tok/s {row['step_seconds']:.1f}s "
-            f"RAM={row['peak_metal_gb']:.2f}GB{err_str}{val_str}",
-            flush=True,
-        )
-        if step_sandbox_warns:
+            with metrics_path.open("a") as mf:
+                mf.write(json.dumps(row) + "\n")
+
+            live_sync.trigger()
+
+            if args.checkpoint_archive is not None and (step % args.eval_every == 0 or step == total_steps):
+                _write_atomic_archive(run_dir, args.checkpoint_archive)
+
+            val_str = (
+                f" | val_r={row['val_mean_reward']:.3f} val_succ={100*row['val_success_rate']:.0f}%"
+                if "val_mean_reward" in row
+                else ""
+            )
+            mt_str = (
+                f" t1v={100*row['t1_valid_rate']:3.0f}% rep={100*row['repair_rate']:3.0f}%"
+                if args.turns >= 2
+                else ""
+            )
+            err_str = ""
+            if step_err_counts:
+                top_errs = ",".join(f"{k}:{v}" for k, v in step_err_counts.most_common(3))
+                err_str = f" errs={{{top_errs}}}"
             print(
-                f"  [SANDBOX WARN] Potential sandbox/infra error on step {step}: {step_sandbox_warns[0]}",
+                f"[Step {step:3d}/{total_steps}] r={row['mean_reward']:6.3f} (max={row['max_reward']:6.3f}) "
+                f"valid={100*row['valid_rate']:3.0f}%{mt_str} trunc={100*row['truncated_rate']:3.0f}% "
+                f"tok={row['mean_tokens']:5.0f} skip={int(row['skipped'])} "
+                f"kl={row['kl']:.4f} gn={row['grad_norm']:.3f} "
+                f"{row['gen_tok_per_s']:.1f}tok/s {row['step_seconds']:.1f}s "
+                f"RAM={row['peak_metal_gb']:.2f}GB{err_str}{val_str}",
                 flush=True,
             )
-
-    live_sync.flush()
-    if hasattr(trainer, "sleep_vllm"):
-        trainer.sleep_vllm()
+            if step_sandbox_warns:
+                print(
+                    f"  [SANDBOX WARN] Potential sandbox/infra error on step {step}: {step_sandbox_warns[0]}",
+                    flush=True,
+                )
+    finally:
+        live_sync.flush()
+        if hasattr(trainer, "sleep_vllm"):
+            trainer.sleep_vllm()
     print(f"\nFinished! Inspect in dashboard: .venv/bin/python scripts/dashboard.py\nRun: {run_dir}")
 
 

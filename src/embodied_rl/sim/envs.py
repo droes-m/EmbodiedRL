@@ -725,6 +725,7 @@ class Arm3DPegInHoleEnv(_BaseArm3DEnv):
 
     SOCKET_TOP_Z = 0.065
     SEAT_Z = 0.032  # peg tip must penetrate >3.3 cm below the 6.5 cm rim
+    PEG_RADIUS = 0.015
 
     def __init__(self, spec: TaskSpec) -> None:
         super().__init__(spec, include_socket=True)
@@ -782,6 +783,7 @@ class Arm3DPegInHoleEnv(_BaseArm3DEnv):
             "hole_pos_est": self.hole_pos_est.tolist(),
             "socket_top_z": self.SOCKET_TOP_Z,
             "seat_z": self.SEAT_Z,
+            "peg_radius": self.PEG_RADIUS,
             "hole_noise_bound": self.noise_std,
         }
         return self._get_obs(), task_info
@@ -825,7 +827,11 @@ class Arm3DPegInHoleEnv(_BaseArm3DEnv):
             "limit_hit": limit_hit,
             "in_contact": bool(np.linalg.norm(frc) > 0.5),
             "force_norm": float(np.linalg.norm(frc)),
+            "ee_force": frc.tolist(),
             "ee_force_z": float(frc[2]),
+            "clearance": float(self.clearance),
+            "socket_top_z": float(self.SOCKET_TOP_Z),
+            "seat_z": float(self.SEAT_Z),
         }
         return self._get_obs(), done, info
 

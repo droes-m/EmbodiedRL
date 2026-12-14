@@ -173,7 +173,7 @@ class TorchGRPOTrainer:
         # Optional colocated vLLM engine with safe L4 / A100 VRAM management
         self._vllm: Any = None
         self._vllm_lora_dir: Path | None = None
-        self._vllm_lora_step: int = 0
+        self._vllm_lora_req_id: int = 0
         self._vllm_offload_hf: bool = False
         self._vllm_awake: bool = False
         self._weights_version: int = 1
@@ -181,6 +181,11 @@ class TorchGRPOTrainer:
         self._active_lora_dir: Path | None = None
         self._active_lora_req: Any = None
         self._frozen_prefix_warned: bool = False
+        self._gpu_total_gib: float = (
+            torch.cuda.get_device_properties(self.device).total_memory / (1024**3)
+            if self.device.type == "cuda"
+            else 0.0
+        )
         if cfg.use_vllm and self.device.type == "cuda":
             self._init_vllm()
 
@@ -236,10 +241,11 @@ class TorchGRPOTrainer:
                 vllm_kwargs["gpu_memory_utilization"] = max(self.cfg.vllm_gpu_memory_utilization, 0.58)
                 self._vllm_offload_hf = False
             elif quant_mode in ("auto", "fp8") and sm >= (8, 9):
-                # L4 (22.5 GiB, SM 8.9): FP8 weights + FP8 KV cache + capped CUDA graphs -> ~60k+ KV tokens!
+                # L4 (22.5 GiB, SM 8.9): FP8 weights + calibrated FP8 KV cache + capped CUDA graphs
                 vllm_kwargs["quantization"] = "fp8"
                 vllm_kwargs["kv_cache_dtype"] = "fp8"
-                vllm_kwargs["gpu_memory_utilization"] = max(min(self.cfg.vllm_gpu_memory_utilization, 0.52), 0.52)
+                vllm_kwargs["calculate_kv_scales"] = True
+                vllm_kwargs["gpu_memory_utilization"] = min(self.cfg.vllm_gpu_memory_utilization, 0.50)
                 self._vllm_offload_hf = False
             else:
                 # L4 BF16 fallback: offload HF weights to 53 GB host RAM during vLLM rollouts (~1.5s roundtrip)
@@ -256,10 +262,17 @@ class TorchGRPOTrainer:
 
             try:
                 self._vllm = LLM(**vllm_kwargs)
-            except TypeError:
-                # Fallback if older vLLM version rejects compilation_config or kv_cache_dtype
+            except Exception as first_exc:
+                # Retry cleanly without optional vLLM flags (e.g., ValidationError/ValueError on compilation_config or fp8 KV)
+                print(
+                    f"[TorchGRPOTrainer] vLLM tuned init failed ({first_exc}); retrying with conservative kwargs...",
+                    flush=True,
+                )
                 vllm_kwargs.pop("compilation_config", None)
                 vllm_kwargs.pop("kv_cache_dtype", None)
+                vllm_kwargs.pop("calculate_kv_scales", None)
+                if not self._vllm_offload_hf and total_gib < 36.0:
+                    vllm_kwargs["gpu_memory_utilization"] = min(vllm_kwargs["gpu_memory_utilization"], 0.45)
                 self._vllm = LLM(**vllm_kwargs)
             self._vllm.sleep(level=1)
             self._vllm_awake = False
@@ -319,6 +332,9 @@ class TorchGRPOTrainer:
         torch = self._torch
         self._vllm.sleep(level=1)
         self._vllm_awake = False
+        # Force a fresh lora_int_id on next wake_up() to avoid stale vLLM LoRA slots across sleep/wake
+        # (sleep(level=1) already discards KV prefix cache, so this costs zero prefix-cache hits!)
+        self._loaded_lora_version = -1
         torch.cuda.empty_cache()
         if self._vllm_offload_hf and not self.cfg.load_in_4bit:
             self.model.to(self.device)
@@ -335,16 +351,17 @@ class TorchGRPOTrainer:
 
         assert self._vllm is not None and self._vllm_lora_dir is not None
 
-        # Only re-save LoRA adapter when policy weights actually changed — keeps lora_int_id stable
-        # across Turns 1 -> 2 -> 3 so vLLM prefix cache hits >90% on multi-turn prompts!
+        # Only re-save LoRA adapter when policy weights changed or after sleep_vllm() — keeps lora_int_id
+        # stable across Turns 1 -> 2 -> 3 while awake so vLLM prefix cache hits >90% on multi-turn prompts!
         if self._loaded_lora_version != self._weights_version:
             old_dir = self._active_lora_dir
-            ver = self._weights_version
-            adapter_dir = self._vllm_lora_dir / f"v{ver}"
+            self._vllm_lora_req_id += 1
+            req_id = self._vllm_lora_req_id
+            adapter_dir = self._vllm_lora_dir / f"v{req_id}"
             self.model.save_pretrained(str(adapter_dir))
             self._active_lora_dir = adapter_dir
-            self._active_lora_req = LoRARequest(f"v{ver}", ver, str(adapter_dir))
-            self._loaded_lora_version = ver
+            self._active_lora_req = LoRARequest(f"v{req_id}", req_id, str(adapter_dir))
+            self._loaded_lora_version = self._weights_version
             if old_dir is not None and old_dir != adapter_dir:
                 shutil.rmtree(old_dir, ignore_errors=True)
 
@@ -354,6 +371,7 @@ class TorchGRPOTrainer:
             max_tokens=max_tok,
             temperature=temp if temp > 0.0 else 0.0,
             top_p=self.cfg.top_p if temp > 0.0 else 1.0,
+            repetition_penalty=1.05 if temp > 0.0 else 1.0,
         )
         # Pass pre-tokenized prompt IDs directly when TokensPrompt is available (zero re-tokenization)
         try:
@@ -754,15 +772,24 @@ class TorchGRPOTrainer:
         total_active_toks = 0
         inv_g = 1.0 / max(len(samples), 1)
         _, inner, lm_head = self._get_inner_backbone()
-        chunk_sz = max(int(self.cfg.logit_chunk_size), 512)
-        ckpt_thresh = max(int(self.cfg.grad_checkpoint_threshold), 4096)
+        chunk_sz = max(int(self.cfg.logit_chunk_size), 32)
+        # Respect configured threshold on 22.5 GiB L4 (default 2048); only raise to 4096 on >=36 GiB GPUs (A100)
+        ckpt_thresh = (
+            max(int(self.cfg.grad_checkpoint_threshold), 4096)
+            if self._gpu_total_gib >= 36.0
+            else int(self.cfg.grad_checkpoint_threshold)
+        )
 
         for item in prepared:
             n_active = float(item["active_pos"].numel())
             seq_len = int(item["input_ids"].shape[1])
-            # Selective activation checkpointing: skip 16-layer recompute on L <= 4096 (saves ~30% bwd time!)
+            # Selective activation checkpointing: skip 16-layer recompute on short sequences within VRAM budget
             if self.cfg.grad_checkpoint:
                 self._set_activation_checkpointing(seq_len > ckpt_thresh)
+
+            # Cap multi-turn PG weight at 1.0 (pure Dr. GRPO when n_active <= max_tokens, prevents 2-3x
+            # gradient dominance of verbose 3-turn trajectories over concise 1-turn tasks!)
+            inv_pg_denom = 1.0 / max(float(self.cfg.max_completion_tokens), n_active, 1.0)
 
             if inner is not None and lm_head is not None:
                 # Zero-recomputation chunked-grad_h lm_head backward (exact gradients, 2x fewer lm_head FLOPs!)
@@ -772,7 +799,6 @@ class TorchGRPOTrainer:
 
                 h_leaf = active_h.detach().requires_grad_(True)
                 n_act_int = int(active_h.shape[0])
-                inv_max_tok = 1.0 / max(float(self.cfg.max_completion_tokens), 1.0)
                 for s in range(0, n_act_int, chunk_sz):
                     e = min(s + chunk_sz, n_act_int)
                     with amp_ctx:
@@ -780,7 +806,7 @@ class TorchGRPOTrainer:
                     cur_lp_c = -F.cross_entropy(logits_c, item["active_tgt"][s:e], reduction="none")
                     old_lp_c = cur_lp_c.detach()
                     ratio_c = torch.exp(torch.clamp(cur_lp_c - old_lp_c, -10.0, 10.0))
-                    pg_c = -(ratio_c * item["tok_adv"][s:e]).sum() * inv_max_tok
+                    pg_c = -(ratio_c * item["tok_adv"][s:e]).sum() * inv_pg_denom
                     if item["ref_lp"] is not None:
                         log_ref_c = torch.clamp(item["ref_lp"][s:e] - cur_lp_c, -20.0, 20.0)
                         kl_c = torch.exp(log_ref_c) - log_ref_c - 1.0
@@ -803,7 +829,7 @@ class TorchGRPOTrainer:
                     )
                 old_lp = cur_lp.detach()
                 ratio = torch.exp(torch.clamp(cur_lp - old_lp, -10.0, 10.0))
-                pg_loss = -(ratio * item["tok_adv"]).sum() / max(float(self.cfg.max_completion_tokens), 1.0)
+                pg_loss = -(ratio * item["tok_adv"]).sum() * inv_pg_denom
                 if item["ref_lp"] is not None:
                     log_ratio_ref = torch.clamp(item["ref_lp"] - cur_lp, -20.0, 20.0)
                     kl_per_tok = torch.exp(log_ratio_ref) - log_ratio_ref - 1.0

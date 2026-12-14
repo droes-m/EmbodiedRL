@@ -493,6 +493,7 @@ def _render_from_keyframes(
     appearance_jitter_seed: int | None = None,
     camera_jitter_seed: int | None = None,
     per_frame_flicker: bool = False,
+    existing_renderer: OffscreenMuJoCoRenderer | None = None,
 ) -> dict[str, np.ndarray]:
     """Replay recorded `(qpos, mocap_pos)` via `mj_forward` and render all cameras cleanly."""
     # Snapshot visual/camera state so the same env can render clean AND appearance_ctrl twins sequentially!
@@ -518,7 +519,11 @@ def _render_from_keyframes(
         base_hl_diff = env.model.vis.headlight.diffuse.copy()
         base_l0_diff = env.model.light_diffuse[0].copy() if env.model.nlight > 0 else None
 
-        renderer = OffscreenMuJoCoRenderer(env.model, width=img_size, height=img_size, camera=cameras[0])
+        renderer = (
+            existing_renderer
+            if existing_renderer is not None
+            else OffscreenMuJoCoRenderer(env.model, width=img_size, height=img_size, camera=cameras[0])
+        )
         frames_by_cam: dict[str, list[np.ndarray]] = {c: [] for c in cameras}
         try:
             for qp, mp in zip(keyframes_qpos, keyframes_mocap):
@@ -534,7 +539,8 @@ def _render_from_keyframes(
                 for cam in cameras:
                     frames_by_cam[cam].append(renderer.render(env.data, camera=cam))
         finally:
-            renderer.close()
+            if existing_renderer is None:
+                renderer.close()
         return {f"frames_{cam}": np.stack(frames_by_cam[cam], axis=0) for cam in cameras}
     finally:
         if orig_light_pos is not None:
@@ -640,33 +646,39 @@ def record_episode_multiview(
         "state_hash": final_state_hash,
     }
 
-    frames_main = _render_from_keyframes(
-        env,
-        keyframes_qpos,
-        keyframes_mocap,
-        cameras=cameras,
-        img_size=img_size,
-        appearance_jitter_seed=appearance_jitter_seed,
-        camera_jitter_seed=camera_jitter_seed,
-        per_frame_flicker=per_frame_flicker,
-    )
-    out: dict = {**shared_scalars, **frames_main, "meta": base_meta}
-
-    # Zero-duplicate-physics paired appearance_ctrl twin rendered from exact same keyframes & camera_jitter_seed!
-    if paired_app_jitter_seed is not None:
-        frames_app = _render_from_keyframes(
+    shared_renderer = OffscreenMuJoCoRenderer(env.model, width=img_size, height=img_size, camera=cameras[0])
+    try:
+        frames_main = _render_from_keyframes(
             env,
             keyframes_qpos,
             keyframes_mocap,
             cameras=cameras,
             img_size=img_size,
-            appearance_jitter_seed=paired_app_jitter_seed,
+            appearance_jitter_seed=appearance_jitter_seed,
             camera_jitter_seed=camera_jitter_seed,
-            per_frame_flicker=True,
+            per_frame_flicker=per_frame_flicker,
+            existing_renderer=shared_renderer,
         )
-        app_meta = dict(base_meta)
-        app_meta["appearance_jitter_seed"] = paired_app_jitter_seed
-        out["_paired_app_ctrl"] = {**shared_scalars, **frames_app, "meta": app_meta}
+        out: dict = {**shared_scalars, **frames_main, "meta": base_meta}
+
+        # Zero-duplicate-physics paired appearance_ctrl twin rendered from exact same keyframes & camera_jitter_seed!
+        if paired_app_jitter_seed is not None:
+            frames_app = _render_from_keyframes(
+                env,
+                keyframes_qpos,
+                keyframes_mocap,
+                cameras=cameras,
+                img_size=img_size,
+                appearance_jitter_seed=paired_app_jitter_seed,
+                camera_jitter_seed=camera_jitter_seed,
+                per_frame_flicker=True,
+                existing_renderer=shared_renderer,
+            )
+            app_meta = dict(base_meta)
+            app_meta["appearance_jitter_seed"] = paired_app_jitter_seed
+            out["_paired_app_ctrl"] = {**shared_scalars, **frames_app, "meta": app_meta}
+    finally:
+        shared_renderer.close()
 
     return out
 

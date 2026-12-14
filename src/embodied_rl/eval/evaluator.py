@@ -6,7 +6,13 @@ from typing import Literal
 
 import numpy as np
 
-from embodied_rl.sandbox import SandboxedControllerClient, SandboxError, extract_code, validate_controller_code
+from embodied_rl.sandbox import (
+    SandboxedControllerClient,
+    SandboxError,
+    extract_code,
+    has_unclosed_code_fence,
+    validate_controller_code,
+)
 from embodied_rl.sim import make_env
 from embodied_rl.tasks.spec import EpisodeResult, EvaluationSummary, TaskSpec
 
@@ -47,6 +53,7 @@ def compute_episode_reward(
     mean_action_norm: float,
     mean_action_jerk: float = 0.0,
     mode: RewardMode = "shaped",
+    progress_override: float | None = None,
 ) -> float:
     """Compute scalar episode reward independently of untrusted controller code.
 
@@ -67,8 +74,11 @@ def compute_episode_reward(
         return 1.0 if success else 0.0
 
     if not success:
-        denom = max(initial_distance, 1e-6)
-        progress = max(0.0, min(1.0, 1.0 - (final_distance / denom)))
+        if progress_override is not None:
+            progress = max(0.0, min(1.0, float(progress_override)))
+        else:
+            denom = max(initial_distance, 1e-6)
+            progress = max(0.0, min(1.0, 1.0 - (final_distance / denom)))
         return round(0.5 * progress, 6)
 
     time_eff = max(0.0, min(1.0, 1.0 - (steps_taken / max(max_steps, 1))))
@@ -101,9 +111,10 @@ def _format_task_checkpoint(
             base = f"s={step}: d={d:.2f} q=[{q[0]:.2f},{q[1]:.2f}]"
     elif family == "arm3d_peg_in_hole":
         ez = float(info.get("ee_z", obs.get("ee_pos", [0.0, 0.0, 0.0])[2]))
-        fz = float(info.get("ee_force_z", obs.get("ee_force", [0.0, 0.0, 0.0])[2]))
+        frc = info.get("ee_force", obs.get("ee_force", [0.0, 0.0, 0.0]))
+        fx, fy, fz = float(frc[0]), float(frc[1]), float(frc[2])
         xy = float(info.get("xy_err", d))
-        base = f"s={step}: z={ez:.3f} Fz={fz:+.1f}N xy={xy:.3f}"
+        base = f"s={step}: z={ez:.3f} xy={xy:.3f} Fz={fz:+.1f}N Fxy=[{fx:+.1f},{fy:+.1f}]N"
     elif family == "arm3d_reach":
         base = f"s={step}: d={d:.3f} v={v:.2f}"
     else:
@@ -164,9 +175,13 @@ def format_simulator_feedback(
         if ep.success:
             seed_parts.append(f"[s{idx}: SOLVED in {ep.steps_taken}s]")
         else:
+            extra_peg = ""
+            if spec.family == "arm3d_peg_in_hole" and ep.min_ee_z is not None:
+                cls_tag = f", {ep.contact_class}" if ep.contact_class else ""
+                extra_peg = f", min_z={ep.min_ee_z:.3f}m{cls_tag}"
             seed_parts.append(
                 f"[s{idx}: FAIL d={ep.final_distance:.3f}m "
-                f"(min={ep.min_distance:.3f}m @v={ep.speed_at_min_dist:.2f}, hold={ep.hold_count}/{spec.hold_steps})]"
+                f"(min={ep.min_distance:.3f}m @v={ep.speed_at_min_dist:.2f}, hold={ep.hold_count}/{spec.hold_steps}{extra_peg})]"
             )
     seeds_line = " ".join(seed_parts)
 
@@ -206,9 +221,17 @@ def format_simulator_feedback(
         joined = "\n  ".join(sample_logs)
         logs_line = f"- Captured print() output:\n  {joined}\n"
 
+    if spec.family == "arm3d_peg_in_hole":
+        clr = float(spec.physics_params.get("clearance", 0.005))
+        criteria_str = (
+            f"goal: z<=0.038m & xy<={clr + 0.008:.3f}m & speed<=0.12m/s, required hold={spec.hold_steps} steps"
+        )
+    else:
+        criteria_str = f"threshold={spec.success_threshold:.3f}m, required hold={spec.hold_steps} steps"
+
     return (
         f"Sandbox probe ran without errors on {n} test seeds, solving {solved}/{n} "
-        f"(threshold={spec.success_threshold:.3f}m, required hold={spec.hold_steps} steps).\n"
+        f"({criteria_str}).\n"
         f"- Seeds: {seeds_line}\n"
         f"{meter_line}\n"
         f"{trace_line}"
@@ -232,6 +255,19 @@ def evaluate_controller(
     capture_prints: bool = False,
 ) -> EvaluationSummary:
     """Validate, sandbox-execute, and evaluate a candidate controller across specified seeds."""
+    if has_unclosed_code_fence(raw_code):
+        return EvaluationSummary(
+            task_id=spec.task_id,
+            valid=False,
+            mean_reward=-1.0,
+            success_rate=0.0,
+            episodes=(),
+            error_type="truncated_code",
+            error_message=(
+                "Output was truncated before closing the ```python``` code block (hit max_tokens limit). "
+                "Write a concise (<80-line) Controller and close the ``` fence."
+            ),
+        )
     code = extract_code(raw_code)
     is_valid, err_type, err_msg = validate_controller_code(code)
     if not is_valid:
@@ -277,6 +313,12 @@ def evaluate_controller(
                 oscillation_count = 0
                 prev_dist = env.initial_distance
                 prev_dd_sign = 0
+                init_xy_err = (
+                    float(np.linalg.norm(np.asarray(obs["ee_pos"])[:2] - env.hole_xy))
+                    if spec.family == "arm3d_peg_in_hole" and hasattr(env, "hole_xy")
+                    else env.initial_distance
+                )
+                min_ee_z = float(obs["ee_pos"][2]) if spec.family == "arm3d_peg_in_hole" else None
 
                 if trace_points >= 2:
                     intermediate_n = trace_points - 2
@@ -296,8 +338,9 @@ def evaluate_controller(
                         if spec.family == "planar_push"
                         else 0.0,
                         "ee_z": float(obs["ee_pos"][2]) if spec.family == "arm3d_peg_in_hole" else 0.0,
+                        "ee_force": list(obs["ee_force"]) if spec.family == "arm3d_peg_in_hole" else [0.0, 0.0, 0.0],
                         "ee_force_z": float(obs["ee_force"][2]) if spec.family == "arm3d_peg_in_hole" else 0.0,
-                        "xy_err": env.initial_distance,
+                        "xy_err": init_xy_err,
                     }
                     task_trace: list[str] = [
                         _format_task_checkpoint(spec.family, 0, obs, init_info, None, 0)
@@ -338,6 +381,10 @@ def evaluate_controller(
                     f_norm = float(last_info.get("force_norm", 0.0))
                     if f_norm > peak_force_n:
                         peak_force_n = f_norm
+                    if min_ee_z is not None:
+                        cur_z = float(last_info.get("ee_z", obs["ee_pos"][2]))
+                        if cur_z < min_ee_z:
+                            min_ee_z = cur_z
 
                     cur_d = float(last_info["distance"])
                     cur_v = float(last_info.get("speed", 0.0))
@@ -375,6 +422,32 @@ def evaluate_controller(
                 n_steps = max(env.step_count, 1)
                 mean_norm = float(np.mean(action_norms)) if action_norms else 0.0
                 mean_jerk = float(np.mean(action_jerks)) if action_jerks else 0.0
+
+                # Physics-grounded decomposed progress for peg-in-hole (eliminates hover/wall r=0.40 local optimum!)
+                # 0.40 * xy_alignment + 0.60 * depth_inside_socket -> scaled by 0.50 into [0.0, 0.50]
+                progress_override: float | None = None
+                contact_class = ""
+                if spec.family == "arm3d_peg_in_hole":
+                    final_xy = float(last_info.get("xy_err", init_xy_err))
+                    final_z = float(last_info.get("ee_z", obs["ee_pos"][2]))
+                    clr = float(last_info.get("clearance", spec.physics_params.get("clearance", 0.005)))
+                    top_z = float(last_info.get("socket_top_z", 0.065))
+                    seat_z = float(last_info.get("seat_z", 0.032))
+                    xy_prog = max(0.0, min(1.0, 1.0 - (final_xy / max(init_xy_err, 1e-6))))
+                    inside_opening = (final_xy <= clr + 0.008) and (final_z < top_z)
+                    if inside_opening:
+                        depth_prog = max(0.0, min(1.0, (top_z - final_z) / max(top_z - seat_z, 1e-6)))
+                        contact_class = "inside_socket"
+                    else:
+                        depth_prog = 0.0
+                        if final_z < top_z - 0.003:
+                            contact_class = "outer_wall"
+                        elif contact_steps > 0:
+                            contact_class = "rim_contact"
+                        else:
+                            contact_class = "above_rim"
+                    progress_override = 0.40 * xy_prog + 0.60 * depth_prog
+
                 reward = compute_episode_reward(
                     valid=True,
                     success=bool(last_info["success"]),
@@ -385,6 +458,7 @@ def evaluate_controller(
                     mean_action_norm=mean_norm,
                     mean_action_jerk=mean_jerk,
                     mode=reward_mode,
+                    progress_override=progress_override,
                 )
                 episodes.append(
                     EpisodeResult(
@@ -410,6 +484,8 @@ def evaluate_controller(
                         peak_force_n=round(peak_force_n, 3),
                         task_trace=tuple(task_trace),
                         debug_logs=ep_prints,
+                        min_ee_z=round(min_ee_z, 4) if min_ee_z is not None else None,
+                        contact_class=contact_class,
                     )
                 )
     except SandboxError as exc:
