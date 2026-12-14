@@ -400,12 +400,30 @@ sys.exit(0)
     assert "B1_AUTO_UNASSIGN=1" in exec_call["args"]
 
 
+class _MockWordTokenizer:
+    """Self-contained deterministic whitespace tokenizer for PyTorch unit tests (no cross-test package import)."""
+
+    def __init__(self) -> None:
+        self.vocab: dict[str, int] = {"<pad>": 0, "<eos>": 1, "Yes": 2, "No": 3}
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+        self.pad_token = "<pad>"
+        self.eos_token = "<eos>"
+        self.chat_template = None
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        ids: list[int] = []
+        for tok in text.replace("\n", " \n ").split():
+            if tok not in self.vocab:
+                self.vocab[tok] = len(self.vocab) + 10
+            ids.append(self.vocab[tok])
+        return ids
+
+
 def test_b1_torch_unified_101_kv_cache_and_eval_parity(tmp_path: Path) -> None:
     """PyTorch test (runs on Colab): verifies unified 101-question KV-cache suite matches uncached scoring exactly."""
     torch = pytest.importorskip("torch")
     from transformers import Qwen2Config, Qwen2ForCausalLM
-
-    from tests.test_b1_model import _MockWordTokenizer
 
     cfg = load_b1_config(CONFIG_PATH)
     tok = _MockWordTokenizer()
