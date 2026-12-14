@@ -1,0 +1,155 @@
+# Gate B1 — Visual Motion + Instruction -> Action Selection (Qwen3-4B + frozen V-JEPA 2.1)
+# Reference specification: docs/GATE_B1_IMPLEMENTATIEPLAN.md (Draft v0.1)
+
+version: "b1_v0.1"
+data_root: "data/b1"
+runs_root: "runs/b1"
+
+physics:
+  timestep: 0.002
+  pusher_radius: 0.023
+  pusher_mass: 0.40
+  pusher_start_x: -0.140
+  pusher_kp: 3500.0
+  pusher_kv: 65.0
+  object_mass: 0.12
+  object_half_height: 0.020
+  contact_friction: 0.12
+  solref: [0.008, 1.0]
+  rot_damping: 0.00005
+  lateral_ramp_s: 0.120
+  forward_speed_mps: 0.85
+  forward_max_disp_m: 0.255
+  rollout_horizon_s: 0.600
+  cross_x_m: 0.170
+
+shapes:
+  id_block:
+    kind: "box"
+    length_m: 0.076
+    width_m: 0.042
+  ood_short_wide:
+    kind: "box"
+    length_m: 0.066
+    width_m: 0.048
+  ood_long_narrow:
+    kind: "box"
+    length_m: 0.086
+    width_m: 0.036
+  disk_control:
+    kind: "disk"
+    radius_m: 0.030
+
+sampling:
+  y_range_m: [-0.035, 0.035]
+  theta_range_rad: [-1.45, 1.45]
+  vy_abs_range_mps: [0.12, 0.32]
+  damp_rate_range_s: [0.34, 1.30]
+  omega_abs_range_rps: [0.5, 2.0]
+  # Fraction of pairs with nonzero omega (balanced -1, +1, 0, 0 via i % 4)
+  omega_signs_cycle: [-1, 1, 0, 0]
+
+goals:
+  - name: "upper"
+    zone_id: 0
+    center_y_m: 0.040
+    half_width_m: 0.039
+  - name: "lower"
+    zone_id: 1
+    center_y_m: -0.040
+    half_width_m: 0.039
+
+actions:
+  min_offset_mm: -144
+  max_offset_mm: 144
+  step_mm: 6
+
+video:
+  camera_name: "overhead"
+  camera_pos: [0.03, 0.0, 0.65]
+  camera_fovy: 46.0
+  img_size: 384
+  pilot_img_size: 192
+  history_frames: 8
+  history_hz: 25
+  history_times_ms: [-280, -240, -200, -160, -120, -80, -40, 0]
+  future_times_ms: [280, 320, 360, 400]
+
+# Independent RNG seeds per split (pilot seeds 41-43 and feasibility seed 1401 reserved for dev)
+splits:
+  dev:
+    n_pairs: 64
+    seed: 1401
+    shapes: ["id_block"]
+    include_rotation_diag_pairs: 16
+  train:
+    n_pairs: 1000
+    seed: 10001
+    shapes: ["id_block"]
+    nested_pair_subsets: [50, 250, 1000]
+  val:
+    n_pairs: 200
+    seed: 20001
+    shapes: ["id_block"]
+  test_id:
+    n_pairs: 400
+    seed: 30001
+    shapes: ["id_block"]
+  test_ood:
+    n_pairs: 400
+    seed: 40001
+    shapes: ["ood_short_wide", "ood_long_narrow"]
+
+# Fixed English prompt templates (train/val templates vs held-out paraphrase test templates)
+prompts:
+  action_train:
+    - "Move the pusher {offset_phrase}, then push forward. Will the block cross the {zone_phrase}?"
+    - "Shift the pusher {offset_phrase} and push straight ahead. Does the block pass through the {zone_phrase}?"
+  action_paraphrase_test:
+    - "Starting by sliding the blue pusher {offset_phrase} and driving forward, will the orange block reach the {zone_phrase}?"
+    - "If the pusher aligns {offset_phrase} before pushing forward, does the block enter the {zone_phrase}?"
+  zone_phrases_train:
+    upper: "upper green zone"
+    lower: "lower green zone"
+  zone_phrases_test:
+    upper: "top green target"
+    lower: "bottom green target"
+  observation:
+    direction: "Is the block moving upward in the image?"
+    speed: "Is the block moving faster than 0.22 m/s?"
+    rotation: "Is the block rotating clockwise?"
+
+vision:
+  backbone: "vjepa2_1_vit_large_384"
+  spatial_pool_grid: 6
+  future_pool_grid: 3
+  dtype: "float16"
+
+model:
+  llm_id: "Qwen/Qwen3-4B"
+  hidden_size: 2560
+  projector_mid_dim: 512
+  lora_rank: 8
+  lora_alpha: 16
+  lora_last_n_layers: 8
+  lora_targets: ["q_proj", "v_proj"]
+  future_loss_weight: 0.1
+  max_seq_len: 256
+  yes_token: "Yes"
+  no_token: "No"
+
+training:
+  seeds: [101, 202, 303]
+  lr_projector: 1.0e-4
+  lr_lora: 2.0e-5
+  grad_clip: 1.0
+  micro_batch: 1
+  grad_accum: 16
+  max_epochs: 3
+  max_cu_budget: 100.0
+
+audit_gates:
+  min_oracle_success: 0.90
+  min_disjoint_direction_pairs: 0.80
+  min_both_goals_solvable_histories: 0.80
+  min_headroom_over_cheap_baseline: 0.10

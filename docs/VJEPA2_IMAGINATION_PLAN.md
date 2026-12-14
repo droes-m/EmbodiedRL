@@ -1,5 +1,7 @@
 # EmbodiedRL × V-JEPA 2 / 2.1 — Camera- & Embodiment-Agnostic Code-Conditioned World Model (Level 2 Plan)
 
+> **Superseded · 2026-12-14** — Follow the [Gate B1 implementation plan (NL)](GATE_B1_IMPLEMENTATIEPLAN.md). Keep this document for historical context. Skip the old Gate 1 run, Model 2A and the `rim_snag` benchmark. Architecture B puts pretrained Qwen3-4B at the centre of visual decision-making.
+
 > **Core Thesis:** A language model writing robot control code should be able to **imagine what its code will look like in the physical world before executing it**, execute it, and **compare reality against its own imagination** in a calibrated latent video space (`V-JEPA 2 / 2.1`) — **agnostic to camera angle, number of camera views ($C \ge 1$), and robot embodiment**.
 
 ---

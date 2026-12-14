@@ -1,5 +1,7 @@
 # EmbodiedRL — Complete Gids van Begin tot Einde
 
+> **Volgende experiment · 14 december 2026** — Het [implementatieplan voor Gate B1](GATE_B1_IMPLEMENTATIEPLAN.md) beschrijft hoe pretrained Qwen3-4B beelden via frozen V-JEPA 2.1 leert gebruiken. Deze gids behandelt de bestaande route via Python-controllers.
+
 > *“Learning Physical Intelligence through Code and Reinforcement Learning”*  
 > Een volledig, nuchter handboek over **wat** we aan het bouwen zijn, **waarom** we elke technische keuze hebben gemaakt, **hoe** alle ML- en systeemtechnieken werken (van GRPO en LoRA tot MuJoCo, `seccomp-bpf` en FP8 vLLM), en **wat** onze experimenten tot nu toe eerlijk hebben bewezen.
 
