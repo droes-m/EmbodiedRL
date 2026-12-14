@@ -300,15 +300,31 @@ def main() -> None:
 
     _apply_resource_limits(cpu_seconds=4, memory_mb=512)
     if sys.platform.startswith("linux") and _os.environ.get("EMBODIED_RL_LINUX_SECCOMP") == "1":
-        # Pre-import all allowed stdlib/numpy modules into sys.modules before locking openat()
+        # Pre-import all allowed stdlib/numpy modules + NumPy 2.x lazy submodules into sys.modules
+        # BEFORE locking openat() via seccomp-bpf, otherwise `np.random.uniform(...)` hits PermissionError!
         import importlib as _imp
         import importlib.util as _ilu
 
-        for _mod_name in sorted(ALLOWED_IMPORT_ROOTS):
+        _preload = list(sorted(ALLOWED_IMPORT_ROOTS)) + [
+            "collections.abc",
+            "numpy.fft",
+            "numpy.linalg",
+            "numpy.ma",
+            "numpy.polynomial",
+            "numpy.random",
+        ]
+        for _mod_name in _preload:
             try:
                 _imp.import_module(_mod_name)
             except Exception:
                 pass
+        # Trigger any lazy C-extension/RNG initialization before openat() is blocked
+        try:
+            _ = float(_np.random.uniform(0.0, 1.0))
+            _ = float(_np.random.default_rng(0).random())
+            _ = float(_np.linalg.norm(_np.zeros(3)))
+        except Exception:
+            pass
         _sec_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "linux_seccomp.py")
         if _os.path.exists(_sec_path):
             _spec = _ilu.spec_from_file_location("_linux_seccomp", _sec_path)

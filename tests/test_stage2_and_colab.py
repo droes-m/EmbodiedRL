@@ -171,3 +171,23 @@ def test_colab_detach_drive_sync_and_unassign_guard(tmp_path) -> None:
     assert not mod.maybe_auto_unassign(auto_unassign=False, drive_synced=True, delay_s=0.0)
     assert not mod.maybe_auto_unassign(auto_unassign=True, drive_synced=False, delay_s=0.0)
 
+
+def test_sandbox_numpy_random_and_linalg_work_inside_worker() -> None:
+    """Regression test for Linux seccomp-bpf lazy-import PermissionError on `np.random.*`."""
+    code = """
+import numpy as np
+
+class Controller:
+    def reset(self, task_info: dict) -> None:
+        self.rng = np.random.default_rng(42)
+
+    def act(self, obs: dict) -> list[float]:
+        jitter = np.random.uniform(-0.01, 0.01, size=2) + self.rng.normal(0.0, 0.005, size=2)
+        n = float(np.linalg.norm(jitter))
+        return [float(jitter[0]), float(jitter[1]) if n >= 0.0 else 0.0]
+"""
+    spec = generate_task("planar_reach", seed=77, k_eval_seeds=2, k_probe_seeds=1)
+    res = evaluate_controller(code, spec)
+    assert res.valid, f"np.random/np.linalg controller failed in sandbox: {res.error_type}: {res.error_message}"
+
+

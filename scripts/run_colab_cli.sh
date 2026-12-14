@@ -235,7 +235,21 @@ if [[ "$REUSE" == "1" ]] && "$COLAB_BIN" status -s "$SESSION" >/dev/null 2>&1; t
   echo "=== Reusing warm Colab session '$SESSION' ==="
 else
   echo "=== Provisioning Colab $GPU (session=$SESSION, dry_run=$DRY_RUN, model=$MODEL, vllm=$USE_VLLM/$VLLM_QUANT, detach=$DETACH, drive=$USE_DRIVE) ==="
-  "$COLAB_BIN" new -s "$SESSION" --gpu "$GPU"
+  PROV_OK=0
+  for attempt in 1 2 3 4 5; do
+    if "$COLAB_BIN" new -s "$SESSION" --gpu "$GPU"; then
+      PROV_OK=1
+      break
+    fi
+    if [[ "$attempt" -lt 5 ]]; then
+      echo "[Retry $attempt/5] Colab $GPU temporarily unavailable (e.g. HTTP 503); retrying in 25s..." >&2
+      sleep 25
+    fi
+  done
+  if [[ "$PROV_OK" != "1" ]]; then
+    echo "Failed to allocate Colab $GPU after 5 attempts." >&2
+    exit 1
+  fi
 fi
 
 if [[ "$USE_DRIVE" == "1" ]]; then
