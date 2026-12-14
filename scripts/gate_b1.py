@@ -145,9 +145,89 @@ def _cmd_sweep_window(args: argparse.Namespace) -> None:
         args.out_json.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
 
 
+def _cmd_encode(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.vision import encode_split_vision_cache
+
+    cfg = load_b1_config(args.config)
+    for split_name in args.split:
+        for mode in args.modes:
+            print(f"[GateB1/encode] split='{split_name}' mode='{mode}' batch={args.batch_size}...", flush=True)
+            idx = encode_split_vision_cache(
+                cfg,
+                split_name,
+                out_dir=args.out_dir,
+                clip_mode=mode,
+                pool_grid=args.pool_grid,
+                batch_size=args.batch_size,
+                shard_size=args.shard_size,
+                hub_revision=args.hub_revision,
+            )
+            print(
+                json.dumps(
+                    {
+                        "cache_key": idx["cache_key"],
+                        "split": split_name,
+                        "clip_mode": mode,
+                        "total_clips": idx["total_clips"],
+                        "n_visual_tokens": idx["n_visual_tokens"],
+                        "d_vis": idx["d_vis"],
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+
+
+def _cmd_probe(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.baselines import run_vjepa_dev_probes
+
+    cfg = load_b1_config(args.config)
+    for split_name in args.split:
+        rep = run_vjepa_dev_probes(
+            cfg,
+            split_name,
+            out_dir=args.out_dir,
+            pool_grid=args.pool_grid,
+            hub_revision=args.hub_revision,
+        )
+        print(json.dumps(rep, indent=2), flush=True)
+        fc = rep["full_clip"]
+        rl = rep["repeat_last_frame"]
+        print(
+            f"\n=== V-JEPA 2.1 Probe Summary ({split_name}) ===\n"
+            f"  Full clip:   dir={fc['obs_direction']['balanced_accuracy']} | "
+            f"speed={fc['obs_speed']['balanced_accuracy']} | "
+            f"rot={fc['obs_rotation']['balanced_accuracy']} | "
+            f"act_ridge={fc['action_ridge_probe']['overall_success']} | "
+            f"act_mlp={fc['action_mlp_probe']['overall_success'] if fc['action_mlp_probe'] else 'n/a'}\n"
+            f"  Repeat last: dir={rl['obs_direction']['balanced_accuracy'] if rl else 'n/a'} | "
+            f"dir_gain_over_repeat_last={rep['direction_gain_over_repeat_last_pp']} pp",
+            flush=True,
+        )
+
+
+def _cmd_smoke(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.model import run_smoke_test
+
+    cfg = load_b1_config(args.config)
+    rep = run_smoke_test(
+        cfg,
+        split_name=args.split,
+        variant=args.variant,
+        out_dir=args.out_dir,
+        run_dir=args.run_dir,
+        max_updates=args.max_updates,
+        batch_n=args.batch_n,
+        seed=args.seed,
+    )
+    print(json.dumps(rep, indent=2), flush=True)
+    if not rep["technical_coupling_passed"]:
+        sys.exit(4)
+
+
 def _cmd_not_yet(args: argparse.Namespace) -> None:
     print(
-        f"[GateB1] Subcommand '{args.command}' is scheduled for Week 2-4 in docs/GATE_B1_IMPLEMENTATIEPLAN.md.",
+        f"[GateB1] Subcommand '{args.command}' is scheduled for Week 3-4 in docs/GATE_B1_IMPLEMENTATIEPLAN.md.",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -185,8 +265,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--out-json", type=Path, default=None)
     p_sw.set_defaults(func=_cmd_sweep_window)
 
-    for stub_name in ("encode", "smoke", "sweep", "freeze", "evaluate"):
-        p_stub = sub.add_parser(stub_name, help=f"(Week 2-4) Gate B1 {stub_name} pipeline stage.")
+    p_enc = sub.add_parser("encode", help="Extract frozen V-JEPA 2.1 sharded features (run in dedicated process).")
+    p_enc.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_enc.add_argument("--split", nargs="+", required=True)
+    p_enc.add_argument("--modes", nargs="+", default=["full", "repeat_last"], choices=["full", "repeat_last", "repeat_first", "shuffle_frames"])
+    p_enc.add_argument("--out-dir", type=Path, default=None)
+    p_enc.add_argument("--pool-grid", type=int, default=None)
+    p_enc.add_argument("--batch-size", type=int, default=8)
+    p_enc.add_argument("--shard-size", type=int, default=256)
+    p_enc.add_argument("--hub-revision", type=str, default="main")
+    p_enc.set_defaults(func=_cmd_encode)
+
+    p_prb = sub.add_parser("probe", help="Run frozen V-JEPA 2.1 motion/rotation/action probes (Without Qwen).")
+    p_prb.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_prb.add_argument("--split", nargs="+", default=["dev"])
+    p_prb.add_argument("--out-dir", type=Path, default=None)
+    p_prb.add_argument("--pool-grid", type=int, default=None)
+    p_prb.add_argument("--hub-revision", type=str, default="main")
+    p_prb.set_defaults(func=_cmd_probe)
+
+    p_smk = sub.add_parser("smoke", help="Run Section 4 Technical Coupling Gate on Qwen3-4B (b1.1 or b1.2).")
+    p_smk.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_smk.add_argument("--split", type=str, default="dev")
+    p_smk.add_argument("--variant", choices=["b1.1", "b1.2"], default="b1.1")
+    p_smk.add_argument("--out-dir", type=Path, default=None)
+    p_smk.add_argument("--run-dir", type=Path, default=None)
+    p_smk.add_argument("--max-updates", type=int, default=200)
+    p_smk.add_argument("--batch-n", type=int, default=32)
+    p_smk.add_argument("--seed", type=int, default=101)
+    p_smk.set_defaults(func=_cmd_smoke)
+
+    for stub_name in ("sweep", "freeze", "evaluate"):
+        p_stub = sub.add_parser(stub_name, help=f"(Week 3-4) Gate B1 {stub_name} pipeline stage.")
         p_stub.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
         p_stub.set_defaults(func=_cmd_not_yet)
 
