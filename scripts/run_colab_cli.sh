@@ -250,6 +250,8 @@ else
     echo "Failed to allocate Colab $GPU after 5 attempts." >&2
     exit 1
   fi
+  # Give the freshly allocated Jupyter kernel a brief moment to stabilize its iopub channel
+  sleep 3
 fi
 
 if [[ "$USE_DRIVE" == "1" ]]; then
@@ -316,9 +318,29 @@ sync_live_dashboard &
 SYNC_PID=$!
 
 echo "=== Executing remote job on $GPU (live log: $LIVE_LOG) ==="
-"$COLAB_BIN" exec -s "$SESSION" \
-  --timeout 0 \
-  "${ENV_ARGS[@]}" \
-  -f scripts/colab_remote_job.py | tee "$LIVE_LOG"
+EXEC_OK=0
+for exec_attempt in 1 2; do
+  : > "$LIVE_LOG"
+  set +e
+  "$COLAB_BIN" exec -s "$SESSION" \
+    --timeout 0 \
+    "${ENV_ARGS[@]}" \
+    -f scripts/colab_remote_job.py | tee "$LIVE_LOG"
+  EXEC_RC="${PIPESTATUS[0]}"
+  set -e
+  if [[ "$EXEC_RC" -eq 0 ]]; then
+    EXEC_OK=1
+    break
+  fi
+  if [[ "$exec_attempt" -eq 1 && ! -s "$LIVE_LOG" ]]; then
+    echo "[Retry] Initial colab exec handshake dropped before output; retrying once in 5s..." >&2
+    sleep 5
+    continue
+  fi
+  exit "$EXEC_RC"
+done
+if [[ "$EXEC_OK" != "1" ]]; then
+  exit 1
+fi
 
 download_artifacts

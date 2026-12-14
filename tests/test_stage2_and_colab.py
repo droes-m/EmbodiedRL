@@ -172,22 +172,110 @@ def test_colab_detach_drive_sync_and_unassign_guard(tmp_path) -> None:
     assert not mod.maybe_auto_unassign(auto_unassign=True, drive_synced=False, delay_s=0.0)
 
 
-def test_sandbox_numpy_random_and_linalg_work_inside_worker() -> None:
-    """Regression test for Linux seccomp-bpf lazy-import PermissionError on `np.random.*`."""
+def test_sandbox_all_allowed_modules_and_numpy_submodules() -> None:
+    """Verify every allowed stdlib module + NumPy 2.x lazy submodule works inside the locked worker."""
     code = """
+import abc
+import array
+import bisect
+import collections
+from collections import deque
+import copy
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
+import functools
+import heapq
+import itertools
+import math
+import numbers
 import numpy as np
+import random
+import statistics
+from typing import Optional
+
+class Mode(Enum):
+    SEEK = 1
+
+@dataclass
+class State:
+    step: int = 0
 
 class Controller:
     def reset(self, task_info: dict) -> None:
         self.rng = np.random.default_rng(42)
+        self.hist = deque(maxlen=4)
+        self.state = State()
+        self.mode = Mode.SEEK
+        self.heap = [3, 1, 2]
+        heapq.heapify(self.heap)
+        _ = (
+            array.array("f", [1.0]),
+            bisect.bisect_left([1, 2, 3], 2),
+            copy.deepcopy({"a": 1}),
+            Decimal("0.1") + Decimal("0.2"),
+            Fraction(1, 3),
+            functools.reduce(lambda a, b: a + b, [1, 2, 3]),
+            list(itertools.islice([1, 2, 3], 2)),
+            isinstance(1.0, numbers.Real),
+            statistics.mean([1.0, 2.0, 3.0]),
+            random.random(),
+            np.fft.rfft(np.array([1.0, 0.0, -1.0, 0.0])),
+            np.ma.masked_array([1.0, 2.0], mask=[False, True]),
+        )
 
     def act(self, obs: dict) -> list[float]:
+        self.state.step += 1
+        self.hist.append(float(obs["pos"][0]))
         jitter = np.random.uniform(-0.01, 0.01, size=2) + self.rng.normal(0.0, 0.005, size=2)
         n = float(np.linalg.norm(jitter))
         return [float(jitter[0]), float(jitter[1]) if n >= 0.0 else 0.0]
 """
     spec = generate_task("planar_reach", seed=77, k_eval_seeds=2, k_probe_seeds=1)
     res = evaluate_controller(code, spec)
-    assert res.valid, f"np.random/np.linalg controller failed in sandbox: {res.error_type}: {res.error_message}"
+    assert res.valid, f"Allowed-modules controller failed in sandbox: {res.error_type}: {res.error_message}"
+
+
+def test_dashboard_error_summary_and_sandbox_alert(tmp_path) -> None:
+    import json
+    from embodied_rl.tracking.dashboard import _load_run_payload
+
+    run_dir = tmp_path / "run_err_test"
+    run_dir.mkdir()
+    (run_dir / "metrics.jsonl").write_text(
+        json.dumps(
+            {
+                "step": 1,
+                "mean_reward": -0.5,
+                "error_counts": {"PermissionError": 2, "ValueError": 1},
+                "sandbox_warnings": ["PermissionError: [Errno 1] Operation not permitted: '.../numpy/random/__init__.py'"],
+            }
+        )
+        + "\n"
+    )
+    payload = _load_run_payload(run_dir)
+    es = payload["error_summary"]
+    assert es["total_crashes"] == 3
+    assert es["top_errors"][0]["label"] == "PermissionError"
+    assert es["top_errors"][0]["is_infra"] is True
+    assert len(es["sandbox_warnings"]) == 1
+
+    # Also test fallback extraction directly from legacy rollouts.jsonl
+    (run_dir / "rollouts.jsonl").write_text(
+        json.dumps(
+            {
+                "step": 1,
+                "valid": False,
+                "error_type": "runtime_error",
+                "error_message": "PermissionError at line 90 in act(): [Errno 1] Operation not permitted: '.../numpy/random/__init__.py'",
+            }
+        )
+        + "\n"
+    )
+    payload2 = _load_run_payload(run_dir)
+    assert payload2["error_summary"]["total_crashes"] == 1
+    assert payload2["error_summary"]["top_errors"][0]["is_infra"] is True
+
 
 

@@ -73,6 +73,28 @@ def _write_atomic_archive(run_dir: Path, archive_path: Path) -> None:
     os.replace(tmp_path, archive_path)
 
 
+def _extract_error_label(error_type: str | None, error_message: str | None) -> str:
+    """Return a concise error bucket (e.g. 'PermissionError', 'ValueError', 'syntax_error')."""
+    msg = (error_message or "").strip()
+    if msg:
+        head = msg.split(":", 1)[0].split(" ", 1)[0].strip()
+        if head.endswith("Error") or head.endswith("Exception"):
+            return head
+    return error_type or "unknown_error"
+
+
+def _is_sandbox_infra_warning(error_type: str | None, error_message: str | None) -> bool:
+    """Detect errors likely caused by sandbox/infra bugs rather than bad model code."""
+    msg = error_message or ""
+    if "PermissionError" in msg or "Operation not permitted" in msg:
+        return True
+    if "dist-packages" in msg or "site-packages" in msg:
+        return True
+    if error_type == "sandbox_error":
+        return True
+    return False
+
+
 def _write_live_sync_archive(run_dir: Path, archive_path: Path) -> None:
     """Pack only lightweight dashboard files (metrics, best_controller, eval_media GIFs) for 15s live sync."""
     tmp_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
@@ -544,6 +566,8 @@ def main() -> None:
         repairs: list[float] = []
         truncated_flags: list[float] = []
         tok_counts: list[int] = []
+        step_err_counts: collections.Counter[str] = collections.Counter()
+        step_sandbox_warns: list[str] = []
 
         with rollouts_path.open("a") as rf:
             for idx, rec in enumerate(records):
@@ -590,6 +614,18 @@ def main() -> None:
                 valids.append(1.0 if ev_final.valid else 0.0)
                 succs.append(ev_final.success_rate)
                 repairs.append(1.0 if rec["repaired"] else 0.0)
+                if not ev_final.valid:
+                    lbl = _extract_error_label(ev_final.error_type, ev_final.error_message)
+                    step_err_counts[lbl] += 1
+                    if _is_sandbox_infra_warning(ev_final.error_type, ev_final.error_message):
+                        warn_msg = f"{lbl}: {(ev_final.error_message or '')[:140]}"
+                        if warn_msg not in step_sandbox_warns:
+                            step_sandbox_warns.append(warn_msg)
+                elif not ev1.valid and _is_sandbox_infra_warning(ev1.error_type, ev1.error_message):
+                    lbl = _extract_error_label(ev1.error_type, ev1.error_message)
+                    warn_msg = f"[t1] {lbl}: {(ev1.error_message or '')[:140]}"
+                    if warn_msg not in step_sandbox_warns:
+                        step_sandbox_warns.append(warn_msg)
 
                 rf.write(
                     json.dumps(
@@ -675,6 +711,8 @@ def main() -> None:
             "step_seconds": round(step_s, 2),
             "peak_metal_gb": round(step_metrics.peak_metal_gb, 3),
             "active_metal_gb": round(step_metrics.active_metal_gb, 3),
+            "error_counts": dict(step_err_counts),
+            "sandbox_warnings": step_sandbox_warns[:3],
         }
 
         if args.curriculum and cur_family == "arm3d_peg_in_hole" and peg_difficulty == "easy":
@@ -721,15 +759,24 @@ def main() -> None:
             if args.turns >= 2
             else ""
         )
+        err_str = ""
+        if step_err_counts:
+            top_errs = ",".join(f"{k}:{v}" for k, v in step_err_counts.most_common(3))
+            err_str = f" errs={{{top_errs}}}"
         print(
             f"[Step {step:3d}/{total_steps}] r={row['mean_reward']:6.3f} (max={row['max_reward']:6.3f}) "
             f"valid={100*row['valid_rate']:3.0f}%{mt_str} trunc={100*row['truncated_rate']:3.0f}% "
             f"tok={row['mean_tokens']:5.0f} skip={int(row['skipped'])} "
             f"kl={row['kl']:.4f} gn={row['grad_norm']:.3f} "
             f"{row['gen_tok_per_s']:.1f}tok/s {row['step_seconds']:.1f}s "
-            f"RAM={row['peak_metal_gb']:.2f}GB{val_str}",
+            f"RAM={row['peak_metal_gb']:.2f}GB{err_str}{val_str}",
             flush=True,
         )
+        if step_sandbox_warns:
+            print(
+                f"  [SANDBOX WARN] Potential sandbox/infra error on step {step}: {step_sandbox_warns[0]}",
+                flush=True,
+            )
 
     print(f"\nFinished! Inspect in dashboard: .venv/bin/python scripts/dashboard.py\nRun: {run_dir}")
 

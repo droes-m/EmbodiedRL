@@ -48,6 +48,12 @@ DASHBOARD_HTML = """<!doctype html>
   .gif-meta { font-size: 12px; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; }
   .badge-ok { color: var(--green); font-weight: 600; }
   .badge-fail { color: var(--amber); font-weight: 600; }
+  .badge-err { color: var(--red); font-weight: 600; }
+  .alert-banner { background: #3b1318; border: 1px solid var(--red); color: #fecaca;
+                  border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; display: none; }
+  .err-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .err-table th, .err-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .err-table th { color: var(--muted); font-weight: 600; }
   pre { background: #0a0e16; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
         overflow-x: auto; font-size: 12px; line-height: 1.45; max-height: 360px; }
 </style>
@@ -62,8 +68,14 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 </header>
 
+<div class="alert-banner" id="sandboxAlert"></div>
 <section class="kpis" id="kpis"></section>
 <section class="charts" id="charts"></section>
+
+<section class="card" style="margin-bottom:18px;" id="errorCard">
+  <h2><span>Error &amp; Sandbox Health Breakdown</span><span id="errMeta"></span></h2>
+  <div id="errBody" style="color:var(--muted);font-size:12px;">No crashes recorded.</div>
+</section>
 
 <section class="card" style="margin-bottom:18px;">
   <h2><span>Checkpoint Eval Rollouts (2D / 3D GIFs)</span><span id="gifCount"></span></h2>
@@ -196,6 +208,32 @@ async function refresh() {
       ], v => v.toFixed(0)),
     ].join("");
 
+    const esc = (s) => String(s || "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const errSummary = data.error_summary || {total_crashes: 0, top_errors: [], sandbox_warnings: []};
+    const alertEl = document.getElementById("sandboxAlert");
+    if (errSummary.sandbox_warnings && errSummary.sandbox_warnings.length) {
+      alertEl.style.display = "block";
+      alertEl.innerHTML = `<strong>SANDBOX / INFRA ALERT (${errSummary.sandbox_warnings.length} warning(s)):</strong> ` +
+        errSummary.sandbox_warnings.slice(0, 2).map(w => `<code>${esc(w)}</code>`).join(" · ");
+    } else {
+      alertEl.style.display = "none";
+    }
+    document.getElementById("errMeta").textContent =
+      errSummary.total_crashes ? `${errSummary.total_crashes} total crashes` : "0 crashes";
+    if (errSummary.top_errors && errSummary.top_errors.length) {
+      const rowsHtml = errSummary.top_errors.map(e => `
+        <tr>
+          <td class="${e.is_infra ? 'badge-err' : 'badge-fail'}">${esc(e.label)}</td>
+          <td>${e.count}</td>
+          <td style="color:var(--muted);font-family:monospace;">${esc(e.sample || "-")}</td>
+        </tr>`).join("");
+      document.getElementById("errBody").innerHTML =
+        `<table class="err-table"><thead><tr><th>Error Type</th><th>Count</th><th>Sample</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
+    } else {
+      document.getElementById("errBody").innerHTML =
+        `<span class="badge-ok">Clean run — no crashes recorded.</span>`;
+    }
+
     const media = data.eval_media || [];
     document.getElementById("gifCount").textContent = `${media.length} clips`;
     document.getElementById("mediaGrid").innerHTML = media.slice().reverse().slice(0, 12).map(m => `
@@ -267,10 +305,77 @@ def _load_run_payload(run_dir: Path) -> dict:
         except json.JSONDecodeError:
             pass
 
+    error_summary = _summarize_errors(run_dir, metrics)
+
     return {
         "metrics": metrics,
         "eval_media": eval_media,
         "best_controller": best_controller,
+        "error_summary": error_summary,
+    }
+
+
+def _summarize_errors(run_dir: Path, metrics: list[dict]) -> dict:
+    """Aggregate crash types and sandbox/infra warnings from metrics.jsonl and rollouts.jsonl."""
+    counts: dict[str, int] = {}
+    samples: dict[str, str] = {}
+    warnings: list[str] = []
+
+    def _is_infra(label: str, msg: str) -> bool:
+        return (
+            "PermissionError" in label
+            or "PermissionError" in msg
+            or "Operation not permitted" in msg
+            or "dist-packages" in msg
+            or "site-packages" in msg
+            or label == "sandbox_error"
+        )
+
+    rollouts_path = run_dir / "rollouts.jsonl"
+    used_rollouts = False
+    if rollouts_path.exists():
+        for line in rollouts_path.read_text(errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            used_rollouts = True
+            if not rec.get("valid", True):
+                msg = str(rec.get("error_message") or "")
+                head = msg.split(":", 1)[0].split(" ", 1)[0].strip() if msg else ""
+                label = head if (head.endswith("Error") or head.endswith("Exception")) else str(rec.get("error_type") or "unknown_error")
+                counts[label] = counts.get(label, 0) + 1
+                if label not in samples and msg:
+                    samples[label] = msg[:140]
+                if _is_infra(label, msg):
+                    w = f"{label}: {msg[:140]}"
+                    if w not in warnings:
+                        warnings.append(w)
+
+    # Also incorporate per-step live-synced error_counts / sandbox_warnings from metrics.jsonl
+    for m in metrics:
+        for w in m.get("sandbox_warnings") or []:
+            if w not in warnings:
+                warnings.append(str(w))
+        if not used_rollouts:
+            for label, cnt in (m.get("error_counts") or {}).items():
+                counts[label] = counts.get(label, 0) + int(cnt)
+
+    top_errors = [
+        {
+            "label": lbl,
+            "count": cnt,
+            "sample": samples.get(lbl, ""),
+            "is_infra": _is_infra(lbl, samples.get(lbl, "")),
+        }
+        for lbl, cnt in sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
+    ]
+    return {
+        "total_crashes": sum(counts.values()),
+        "top_errors": top_errors,
+        "sandbox_warnings": warnings[:5],
     }
 
 
