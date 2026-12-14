@@ -191,17 +191,21 @@ def _cmd_probe(args: argparse.Namespace) -> None:
             hub_revision=args.hub_revision,
         )
         print(json.dumps(rep, indent=2), flush=True)
-        fc = rep["full_clip"]
-        rl = rep["repeat_last_frame"]
+        print(f"\n=== V-JEPA 2.1 Probe Summary ({split_name}) ===", flush=True)
+        for m_name, m_rep in rep["modes"].items():
+            print(
+                f"  [{m_name:14s}] dir={m_rep['obs_direction']['balanced_accuracy']} "
+                f"(144tok={m_rep['obs_direction_full_tokens']['balanced_accuracy']}) | "
+                f"speed={m_rep['obs_speed']['balanced_accuracy']} | "
+                f"rot={m_rep['obs_rotation']['balanced_accuracy']} | "
+                f"act_ridge={m_rep['action_ridge_probe']['overall_success']} | "
+                f"act_mlp={m_rep['action_mlp_probe']['overall_success'] if m_rep['action_mlp_probe'] else 'n/a'}",
+                flush=True,
+            )
         print(
-            f"\n=== V-JEPA 2.1 Probe Summary ({split_name}) ===\n"
-            f"  Full clip:   dir={fc['obs_direction']['balanced_accuracy']} | "
-            f"speed={fc['obs_speed']['balanced_accuracy']} | "
-            f"rot={fc['obs_rotation']['balanced_accuracy']} | "
-            f"act_ridge={fc['action_ridge_probe']['overall_success']} | "
-            f"act_mlp={fc['action_mlp_probe']['overall_success'] if fc['action_mlp_probe'] else 'n/a'}\n"
-            f"  Repeat last: dir={rl['obs_direction']['balanced_accuracy'] if rl else 'n/a'} | "
-            f"dir_gain_over_repeat_last={rep['direction_gain_over_repeat_last_pp']} pp",
+            f"  Gains: dir_vs_repeat_last={rep['direction_gain_over_repeat_last_pp']}pp | "
+            f"dir_vs_repeat_first={rep['direction_gain_over_repeat_first_pp']}pp | "
+            f"time_reversal_flip={rep['time_reversal_flip_check']}",
             flush=True,
         )
 
@@ -268,12 +272,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc = sub.add_parser("encode", help="Extract frozen V-JEPA 2.1 sharded features (run in dedicated process).")
     p_enc.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
     p_enc.add_argument("--split", nargs="+", required=True)
-    p_enc.add_argument("--modes", nargs="+", default=["full", "repeat_last"], choices=["full", "repeat_last", "repeat_first", "shuffle_frames"])
+    p_enc.add_argument(
+        "--modes",
+        nargs="+",
+        default=["full", "repeat_last", "repeat_first", "shuffle_frames", "reverse_frames"],
+        choices=["full", "repeat_last", "repeat_first", "shuffle_frames", "reverse_frames"],
+    )
     p_enc.add_argument("--out-dir", type=Path, default=None)
     p_enc.add_argument("--pool-grid", type=int, default=None)
     p_enc.add_argument("--batch-size", type=int, default=8)
     p_enc.add_argument("--shard-size", type=int, default=256)
-    p_enc.add_argument("--hub-revision", type=str, default="main")
+    p_enc.add_argument("--hub-revision", type=str, default=None)
     p_enc.set_defaults(func=_cmd_encode)
 
     p_prb = sub.add_parser("probe", help="Run frozen V-JEPA 2.1 motion/rotation/action probes (Without Qwen).")
@@ -281,7 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prb.add_argument("--split", nargs="+", default=["dev"])
     p_prb.add_argument("--out-dir", type=Path, default=None)
     p_prb.add_argument("--pool-grid", type=int, default=None)
-    p_prb.add_argument("--hub-revision", type=str, default="main")
+    p_prb.add_argument("--hub-revision", type=str, default=None)
     p_prb.set_defaults(func=_cmd_probe)
 
     p_smk = sub.add_parser("smoke", help="Run Section 4 Technical Coupling Gate on Qwen3-4B (b1.1 or b1.2).")

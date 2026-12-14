@@ -17,8 +17,12 @@ from embodied_rl.b1.baselines import (
 from embodied_rl.b1.dataset import collect_split, load_b1_config
 from embodied_rl.b1.vision import (
     _sha256_file,
+    clean_vjepa_ema_state_dict,
+    compute_manifest_fingerprint,
     compute_vision_cache_key,
+    download_verified_checkpoint,
     encode_split_vision_cache,
+    load_split_manifest,
     load_vision_cache,
     pool_spatiotemporal_grid_np,
     pool_spatiotemporal_grid_torch,
@@ -74,6 +78,15 @@ def test_b1_clip_modes_and_causal_future_isolation() -> None:
     assert not np.array_equal(sh, frames)
     assert np.array_equal(sh, transform_clip_for_mode(frames, "shuffle_frames", seed=42))
 
+    rev = transform_clip_for_mode(frames, "reverse_frames")
+    assert rev.shape == frames.shape
+    assert np.array_equal(rev, frames[::-1])
+
+    # Verify Meta ema_encoder state_dict prefix stripping
+    raw_sd = {"module.backbone.patch_embed.weight": 1, "module.norm.bias": 2, "backbone.fc.weight": 3, "head.weight": 4}
+    clean_sd = clean_vjepa_ema_state_dict(raw_sd)
+    assert clean_sd == {"patch_embed.weight": 1, "norm.bias": 2, "fc.weight": 3, "head.weight": 4}
+
 
 def test_b1_cache_key_sensitivity_and_shard_checksum_guard(tmp_path) -> None:
     """Cache key must change on any preprocessing/mode/grid/revision change; corrupted shards must raise."""
@@ -87,7 +100,56 @@ def test_b1_cache_key_sensitivity_and_shard_checksum_guard(tmp_path) -> None:
     cfg_shift["video"]["history_times_ms"] = [-140, -120, -100, -80, -60, -40, -20, 0]
     assert compute_vision_cache_key(cfg_shift, "dev", clip_mode="full") != k_base
 
-    # Build a synthetic valid shard and verify load + checksum tamper detection + NaN guard
+    # Manifest fingerprint & split seed MUST change cache key even when history_ids are identical!
+    man_a = [{"history_id": "h0", "clip_hash": "aaaa", "physics_hash": "p0"}]
+    man_b = [{"history_id": "h0", "clip_hash": "bbbb", "physics_hash": "p0"}]
+    fp_a = compute_manifest_fingerprint(man_a)
+    fp_b = compute_manifest_fingerprint(man_b)
+    assert fp_a != fp_b
+    assert compute_vision_cache_key(cfg, "dev", manifest_fingerprint=fp_a) != compute_vision_cache_key(
+        cfg, "dev", manifest_fingerprint=fp_b
+    )
+    assert compute_vision_cache_key(cfg, "dev", checkpoint_sha256="sha1") != compute_vision_cache_key(
+        cfg, "dev", checkpoint_sha256="sha2"
+    )
+    cfg_seed2 = copy.deepcopy(cfg)
+    cfg_seed2["splits"]["dev"]["seed"] = 9999
+    assert compute_vision_cache_key(cfg_seed2, "dev") != k_base
+
+    # Config hub_revision must be pinned to a full commit SHA (never floating 'main')
+    assert cfg["vision"]["hub_revision"] != "main" and len(cfg["vision"]["hub_revision"]) == 40
+
+    # In-place RGB clip file modification WITHOUT updating manifest.jsonl MUST still change fingerprint!
+    clip_dir = tmp_path / "split_fp"
+    (clip_dir / "clips").mkdir(parents=True)
+    cfile = clip_dir / "clips" / "h0.npz"
+    np.savez(cfile, frames=np.zeros((8, 16, 16, 3), dtype=np.uint8))
+    man_disk = [{"history_id": "h0", "clip_file": "clips/h0.npz", "clip_hash": "same", "physics_hash": "p0"}]
+    fp_disk_1 = compute_manifest_fingerprint(man_disk, split_dir=clip_dir)
+    np.savez(cfile, frames=np.ones((8, 16, 16, 3), dtype=np.uint8))
+    fp_disk_2 = compute_manifest_fingerprint(man_disk, split_dir=clip_dir)
+    assert fp_disk_1 != fp_disk_2
+
+    # Checkpoint SHA-256 verification must reject tampered files loudly
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    fake_ckpt = ckpt_dir / "vjepa2_1_vitl_dist_vitG_384.pt"
+    fake_ckpt.write_bytes(b"fake_checkpoint_payload")
+    good_sha = _sha256_file(fake_ckpt)
+    p_ok, sha_ok = download_verified_checkpoint(
+        "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitl_dist_vitG_384.pt",
+        cache_dir=ckpt_dir,
+        expected_sha256=good_sha,
+    )
+    assert p_ok == fake_ckpt and sha_ok == good_sha
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        download_verified_checkpoint(
+            "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitl_dist_vitG_384.pt",
+            cache_dir=ckpt_dir,
+            expected_sha256="0" * 64,
+        )
+
+    # Build a synthetic valid shard and verify load + expected_history_ids guard + checksum tamper + NaN guard
     cdir = tmp_path / "cache"
     cdir.mkdir()
     sh_path = cdir / "shard_0000.npz"
@@ -102,8 +164,12 @@ def test_b1_cache_key_sensitivity_and_shard_checksum_guard(tmp_path) -> None:
     }
     (cdir / "index.json").write_text(json.dumps(idx), encoding="utf-8")
 
-    loaded, meta = load_vision_cache(cdir, verify_checksums=True)
+    loaded, meta = load_vision_cache(cdir, verify_checksums=True, expected_history_ids={"h0", "h1"})
     assert set(loaded.keys()) == {"h0", "h1"} and meta["d_vis"] == 8
+
+    # Missing expected history_id MUST raise!
+    with pytest.raises(ValueError, match="history_id mismatch"):
+        load_vision_cache(cdir, verify_checksums=True, expected_history_ids={"h0", "h1", "h2"})
 
     # Corrupt shard without updating checksum -> MUST fail
     feats_bad = feats.copy()
@@ -161,13 +227,15 @@ def test_b1_vjepa_feature_probes_pure_numpy() -> None:
 
     rep = evaluate_vjepa_feature_probes(feats, labels, n_goals=2, run_torch_mlp=False)
     assert rep["obs_direction"]["balanced_accuracy"] >= 0.95
+    assert rep["obs_direction_full_tokens"]["balanced_accuracy"] >= 0.95
     assert rep["obs_speed"]["balanced_accuracy"] >= 0.95
     assert rep["obs_rotation"]["balanced_accuracy"] >= 0.95
     assert rep["action_ridge_probe"]["overall_success"] >= 0.95
+    assert rep["action_ridge_probe_full_tokens"]["overall_success"] >= 0.95
 
 
 def test_b1_torch_encode_and_resume_with_mock_encoder(tmp_path) -> None:
-    """PyTorch test (runs on Colab): verifies encode_split_vision_cache, pooling equivalence, and shard resume."""
+    """PyTorch test (runs on Colab): verifies cache identity on changed clips AND 3-shard partial corruption resume."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
 
@@ -181,38 +249,68 @@ def test_b1_torch_encode_and_resume_with_mock_encoder(tmp_path) -> None:
     class _TinyMockEncoder(nn.Module):
         def forward(self, x):
             b = x.shape[0]
-            # Produce deterministic (B, 4*24*24, 16) tokens driven by mean frame intensity
             val = x.mean(dim=(1, 3, 4))  # (B, 8)
             t4 = val.view(b, 4, 2).mean(dim=2).view(b, 4, 1, 1, 1)
-            out = t4.expand(b, 4, 24, 24, 16).reshape(b, 4 * 24 * 24, 16)
-            return out
+            return t4.expand(b, 4, 24, 24, 16).reshape(b, 4 * 24 * 24, 16)
 
     cfg = load_b1_config(CONFIG_PATH)
+    cfg["splits"]["dev"]["include_rotation_diag_pairs"] = 0
     ds_dir = tmp_path / "ds_enc"
-    collect_split(cfg, "dev", out_dir=ds_dir, img_size=64, max_pairs=4, workers=1)
+    # Collect 3 lateral pairs = 6 histories -> shard_size=2 produces EXACTLY 3 shards (shard_0000, shard_0001, shard_0002)!
+    collect_split(cfg, "dev", out_dir=ds_dir, img_size=64, max_pairs=3, workers=1)
+    man = load_split_manifest(ds_dir, "dev")
+    all_hids = {r["history_id"] for r in man}
+    assert len(all_hids) == 6
+
     idx1 = encode_split_vision_cache(
         cfg,
         "dev",
         out_dir=ds_dir,
         clip_mode="full",
         batch_size=2,
-        shard_size=4,
+        shard_size=2,
         device="cpu",
         encoder_override=_TinyMockEncoder(),
     )
-    assert idx1["total_clips"] >= 8 and idx1["d_vis"] == 16 and idx1["n_visual_tokens"] == 144
+    assert idx1["total_clips"] == 6 and len(idx1["shards"]) == 3
+    cdir1 = ds_dir / "features" / idx1["cache_key"]
+    feats1, _ = load_vision_cache(cdir1, verify_checksums=True, expected_history_ids=all_hids)
 
-    # Resume on already-complete cache must reuse existing shards cleanly
-    idx2 = encode_split_vision_cache(
+    # REGRESSION 1 (Astra): Corrupt shard_0000.npz out of 3 shards and resume -> MUST restore ALL 6 clips!
+    sh0 = cdir1 / "shard_0000.npz"
+    sh0.write_bytes(b"corrupted_bytes")
+    idx_resumed = encode_split_vision_cache(
         cfg,
         "dev",
         out_dir=ds_dir,
         clip_mode="full",
         batch_size=2,
-        shard_size=4,
+        shard_size=2,
         device="cpu",
         encoder_override=_TinyMockEncoder(),
     )
-    assert idx2["total_clips"] == idx1["total_clips"]
-    feats_loaded, _ = load_vision_cache(ds_dir / "features" / idx1["cache_key"])
-    assert len(feats_loaded) == idx1["total_clips"]
+    assert idx_resumed["total_clips"] == 6
+    assert "shard_0001.npz" in idx_resumed["shards"] and "shard_0002.npz" in idx_resumed["shards"]
+    assert "shard_0003.npz" in idx_resumed["shards"]
+    feats_resumed, _ = load_vision_cache(cdir1, verify_checksums=True, expected_history_ids=all_hids)
+    for hid in all_hids:
+        assert np.allclose(feats_resumed[hid].astype(np.float32), feats1[hid].astype(np.float32), atol=1e-4)
+
+    # REGRESSION 2 (Astra): Replace all 6 RGB clips with a new seed (IDENTICAL history_ids!) -> MUST NOT reuse old cache!
+    cfg2 = copy.deepcopy(cfg)
+    cfg2["splits"]["dev"]["seed"] = 9999
+    collect_split(cfg2, "dev", out_dir=ds_dir, img_size=64, max_pairs=3, workers=1)
+    idx2 = encode_split_vision_cache(
+        cfg2,
+        "dev",
+        out_dir=ds_dir,
+        clip_mode="full",
+        batch_size=2,
+        shard_size=2,
+        device="cpu",
+        encoder_override=_TinyMockEncoder(),
+    )
+    assert idx2["cache_key"] != idx1["cache_key"]
+    feats2, _ = load_vision_cache(ds_dir / "features" / idx2["cache_key"], verify_checksums=True, expected_history_ids=all_hids)
+    # At least one feature must genuinely differ (zero stale feature reuse!)
+    assert any(not np.array_equal(feats1[h], feats2[h]) for h in all_hids)

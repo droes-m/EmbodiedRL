@@ -121,6 +121,10 @@ prompts:
 
 vision:
   backbone: "vjepa2_1_vit_large_384"
+  hub_repo: "facebookresearch/vjepa2"
+  hub_revision: "204698b45b3712590f06245fbfba32d3be539812"
+  checkpoint_url: "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitl_dist_vitG_384.pt"
+  checkpoint_sha256: ""
   spatial_pool_grid: 6
   future_pool_grid: 3
   dtype: "float16"

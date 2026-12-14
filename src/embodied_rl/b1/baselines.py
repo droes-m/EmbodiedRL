@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from embodied_rl.b1.dataset import get_dataset_dir
-from embodied_rl.b1.vision import compute_vision_cache_key, load_vision_cache
+from embodied_rl.b1.vision import VALID_CLIP_MODES, load_split_manifest, load_vision_cache, resolve_vision_cache_dir
 
 
 def compute_balanced_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -69,15 +69,34 @@ def summarize_vjepa_clip_feature(feat_4d: np.ndarray) -> np.ndarray:
     return np.concatenate([g_last, g_delta, tb_last, tb_delta], axis=0)
 
 
+def _normalize_features(
+    Xtr: np.ndarray,
+    *X_others: np.ndarray,
+    standardize_per_feature: bool = True,
+) -> tuple[np.ndarray, ...]:
+    """Normalize feature matrices without leakage; uses global RMS for high-D spatial token grids."""
+    mu = Xtr.mean(axis=0, keepdims=True)
+    Xtr_c = Xtr - mu
+    if standardize_per_feature:
+        scale = np.maximum(Xtr.std(axis=0, keepdims=True), 1e-6)
+    else:
+        scale = max(float(np.sqrt(np.mean(Xtr_c * Xtr_c))), 1e-6)
+    out = [Xtr_c / scale]
+    for Xo in X_others:
+        out.append((Xo - mu) / scale)
+    return tuple(out)
+
+
 def _dual_ridge_binary_cv(
     X: np.ndarray,
     y: np.ndarray,
     root_ids: list[str],
     *,
     n_folds: int = 5,
-    alphas: tuple[float, ...] = (1.0, 10.0, 100.0, 1000.0),
+    alphas: tuple[float, ...] = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0),
+    standardize_per_feature: bool = True,
 ) -> dict[str, Any]:
-    """Fast kernel/dual Ridge binary classifier (`N << D` safe!) with root-grouped CV."""
+    """Fast dimension-normalized dual Ridge binary classifier (`N << D` safe!) with root-grouped CV."""
     uniq_roots = sorted(set(root_ids))
     root_to_fold = {rid: idx % n_folds for idx, rid in enumerate(uniq_roots)}
     folds = np.asarray([root_to_fold[rid] for rid in root_ids], dtype=np.int64)
@@ -85,6 +104,7 @@ def _dual_ridge_binary_cv(
     y_pm = np.where(y_bin, 1.0, -1.0)
     preds = np.zeros(len(y_bin), dtype=np.float64)
     evaluated = np.zeros(len(y_bin), dtype=bool)
+    inv_d = 1.0 / max(float(X.shape[1]), 1.0)
 
     for fold in range(n_folds):
         tr = folds != fold
@@ -94,27 +114,25 @@ def _dual_ridge_binary_cv(
         if len(np.unique(y_bin[tr])) < 2:
             continue
 
-        Xtr = X[tr].astype(np.float64)
-        Xva = X[va].astype(np.float64)
-        mu = Xtr.mean(axis=0, keepdims=True)
-        sd = np.maximum(Xtr.std(axis=0, keepdims=True), 1e-6)
-        Xtr_n = (Xtr - mu) / sd
-        Xva_n = (Xva - mu) / sd
+        Xtr_n, Xva_n = _normalize_features(
+            X[tr].astype(np.float64),
+            X[va].astype(np.float64),
+            standardize_per_feature=standardize_per_feature,
+        )
 
-        # Dual form: K = Xtr Xtr^T (shape N_tr x N_tr) -> millisecond solve even when D = 4096!
-        K = Xtr_n @ Xtr_n.T
-        Kva = Xva_n @ Xtr_n.T
+        # Dimension-normalized dual kernel K = (Xtr Xtr^T) / D -> diag(K) ~ 1.0 for ANY D (32..147456)!
+        K = (Xtr_n @ Xtr_n.T) * inv_d
+        Kva = (Xva_n @ Xtr_n.T) * inv_d
         n_tr = K.shape[0]
         eye = np.eye(n_tr, dtype=np.float64)
         ytr = y_pm[tr]
 
-        # Select alpha via exact closed-form Leave-One-Out (LOO) score on training Gram matrix!
+        # Select alpha via exact closed-form Leave-One-Out (LOO) score on training Gram matrix
         best_alpha = alphas[0]
         best_loo = -1.0
         for alpha in alphas:
             inv_mat = np.linalg.inv(K + alpha * eye)
             dual_w = inv_mat @ ytr
-            # Exact LOO residuals for Ridge: r_i = dual_w_i / inv_mat_{i,i}
             loo_pred = ytr - dual_w / np.maximum(np.diag(inv_mat), 1e-12)
             bacc = compute_balanced_accuracy(y_bin[tr], loo_pred > 0.0)
             if not math.isnan(bacc) and bacc > best_loo:
@@ -141,9 +159,10 @@ def _dual_ridge_action_probe_cv(
     *,
     n_goals: int = 2,
     n_folds: int = 5,
-    alphas: tuple[float, ...] = (1.0, 10.0, 100.0, 1000.0),
+    alphas: tuple[float, ...] = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0),
+    standardize_per_feature: bool = True,
 ) -> dict[str, Any]:
-    """Fast non-Qwen Ridge action-offset regressor on frozen V-JEPA features via root-grouped CV."""
+    """Fast non-Qwen dimension-normalized Ridge action-offset regressor on frozen V-JEPA features via root-grouped CV."""
     root_ids = sorted({r["root_id"] for r in labels_lat})
     root_to_fold = {rid: idx % n_folds for idx, rid in enumerate(root_ids)}
     offsets_arr = np.asarray(labels_lat[0]["action_offsets_mm"], dtype=np.float64) if labels_lat else np.zeros(0)
@@ -169,22 +188,24 @@ def _dual_ridge_action_probe_cv(
         X = np.stack(X_list, axis=0).astype(np.float64)
         y = np.asarray(y_list, dtype=np.float64)
         folds = np.asarray(f_list, dtype=np.int64)
+        inv_d = 1.0 / max(float(X.shape[1]), 1.0)
 
         for fold in range(n_folds):
             tr = (folds != fold) & np.isfinite(y)
             va = np.nonzero(folds == fold)[0]
             if int(tr.sum()) < 6 or va.size == 0:
                 continue
-            mu = X[tr].mean(axis=0, keepdims=True)
-            sd = np.maximum(X[tr].std(axis=0, keepdims=True), 1e-6)
-            Xtr = (X[tr] - mu) / sd
-            Xva = (X[va] - mu) / sd
+            Xtr, Xva = _normalize_features(
+                X[tr],
+                X[va],
+                standardize_per_feature=standardize_per_feature,
+            )
             ytr = y[tr]
             y_mean = float(ytr.mean())
             ytr_c = ytr - y_mean
 
-            K = Xtr @ Xtr.T
-            Kva = Xva @ Xtr.T
+            K = (Xtr @ Xtr.T) * inv_d
+            Kva = (Xva @ Xtr.T) * inv_d
             eye = np.eye(K.shape[0], dtype=np.float64)
             best_alpha = alphas[0]
             best_mse = float("inf")
@@ -320,6 +341,63 @@ def evaluate_vjepa_mlp_action_probe_torch(
     }
 
 
+def flatten_vjepa_tokens(feat_4d: np.ndarray) -> np.ndarray:
+    """Preserve the FULL `(T=4, g=6, g=6, D_v)` spatial-temporal token grid as a unit-normalized 1D vector."""
+    flat = feat_4d.astype(np.float32).ravel()
+    norm = float(np.linalg.norm(flat))
+    return flat / max(norm, 1e-6)
+
+
+def _dual_ridge_cross_eval_flip(
+    X_full: np.ndarray,
+    X_rev: np.ndarray,
+    y_up: np.ndarray,
+    root_ids: list[str],
+    *,
+    n_folds: int = 5,
+    alpha: float = 0.1,
+    standardize_per_feature: bool = True,
+) -> dict[str, Any]:
+    """Train direction probe on `full` clips, evaluate on `reverse_frames` clips to check if predicted sign flips."""
+    uniq_roots = sorted(set(root_ids))
+    root_to_fold = {rid: idx % n_folds for idx, rid in enumerate(uniq_roots)}
+    folds = np.asarray([root_to_fold[rid] for rid in root_ids], dtype=np.int64)
+    y_bin = np.asarray(y_up, dtype=bool)
+    y_pm = np.where(y_bin, 1.0, -1.0)
+    pred_full = np.zeros(len(y_bin), dtype=np.float64)
+    pred_rev = np.zeros(len(y_bin), dtype=np.float64)
+    eval_mask = np.zeros(len(y_bin), dtype=bool)
+    inv_d = 1.0 / max(float(X_full.shape[1]), 1.0)
+
+    for fold in range(n_folds):
+        tr = folds != fold
+        va = folds == fold
+        if int(tr.sum()) < 6 or int(va.sum()) == 0 or len(np.unique(y_bin[tr])) < 2:
+            continue
+        Xtr_n, Xva_f, Xva_r = _normalize_features(
+            X_full[tr].astype(np.float64),
+            X_full[va].astype(np.float64),
+            X_rev[va].astype(np.float64),
+            standardize_per_feature=standardize_per_feature,
+        )
+        K = (Xtr_n @ Xtr_n.T) * inv_d
+        dw = np.linalg.solve(K + alpha * np.eye(K.shape[0]), y_pm[tr])
+        pred_full[va] = ((Xva_f @ Xtr_n.T) * inv_d) @ dw
+        pred_rev[va] = ((Xva_r @ Xtr_n.T) * inv_d) @ dw
+        eval_mask[va] = True
+
+    if not np.any(eval_mask):
+        return {"flip_rate": None, "reversed_matches_inverted_label_acc": None, "n": 0}
+    pf = pred_full[eval_mask] > 0.0
+    pr = pred_rev[eval_mask] > 0.0
+    yb = y_bin[eval_mask]
+    return {
+        "flip_rate": round(float(np.mean(pf != pr)), 4),
+        "reversed_matches_inverted_label_acc": round(float(compute_balanced_accuracy(~yb, pr)), 4),
+        "n": int(eval_mask.sum()),
+    }
+
+
 def evaluate_vjepa_feature_probes(
     feats_4d: dict[str, np.ndarray],
     labels: list[dict[str, Any]],
@@ -327,34 +405,44 @@ def evaluate_vjepa_feature_probes(
     n_goals: int = 2,
     run_torch_mlp: bool = True,
 ) -> dict[str, Any]:
-    """Run all observation + action probes on a loaded V-JEPA 2.1 feature dictionary."""
+    """Run observation + action probes on BOTH compact summary AND full 144-token spatial representations."""
     feats_vec = {hid: summarize_vjepa_clip_feature(arr) for hid, arr in feats_4d.items()}
+    feats_full = {hid: flatten_vjepa_tokens(arr) for hid, arr in feats_4d.items()}
 
     labels_lat = [r for r in labels if r["pair_kind"] == "lateral" and r["history_id"] in feats_vec]
     labels_all = [r for r in labels if r["history_id"] in feats_vec]
 
-    # 1) Direction (`moving_up`) on lateral pairs
+    # 1) Direction (`moving_up`) on lateral pairs (compact summary + full 144 tokens)
     X_dir = np.stack([feats_vec[r["history_id"]] for r in labels_lat], axis=0)
+    X_dir_full = np.stack([feats_full[r["history_id"]] for r in labels_lat], axis=0)
     y_dir = np.asarray([bool(r["obs_labels"]["moving_up"]) for r in labels_lat], dtype=bool)
     r_dir = [r["root_id"] for r in labels_lat]
     res_dir = _dual_ridge_binary_cv(X_dir, y_dir, r_dir)
+    res_dir_full = _dual_ridge_binary_cv(X_dir_full, y_dir, r_dir, standardize_per_feature=False)
 
-    # 2) Speed (`fast_speed`: |vy| > 0.22 m/s) on lateral pairs
+    # 2) Speed (`fast_speed`: |vy| > 0.22 m/s)
     y_spd = np.asarray([bool(r["obs_labels"]["fast_speed"]) for r in labels_lat], dtype=bool)
     res_spd = _dual_ridge_binary_cv(X_dir, y_spd, r_dir)
+    res_spd_full = _dual_ridge_binary_cv(X_dir_full, y_spd, r_dir, standardize_per_feature=False)
 
-    # 3) Rotation (`rotating_cw`) ONLY on histories with non-None rotation label (nonzero omega, non-disk!)
+    # 3) Rotation (`rotating_cw`) ONLY on histories with non-None rotation label
     rot_recs = [r for r in labels_all if r["obs_labels"].get("rotating_cw") is not None]
     if len(rot_recs) >= 10:
         X_rot = np.stack([feats_vec[r["history_id"]] for r in rot_recs], axis=0)
+        X_rot_full = np.stack([feats_full[r["history_id"]] for r in rot_recs], axis=0)
         y_rot = np.asarray([bool(r["obs_labels"]["rotating_cw"]) for r in rot_recs], dtype=bool)
         r_rot = [r["root_id"] for r in rot_recs]
         res_rot = _dual_ridge_binary_cv(X_rot, y_rot, r_rot)
+        res_rot_full = _dual_ridge_binary_cv(X_rot_full, y_rot, r_rot, standardize_per_feature=False)
     else:
         res_rot = {"balanced_accuracy": None, "n": len(rot_recs)}
+        res_rot_full = {"balanced_accuracy": None, "n": len(rot_recs)}
 
     # 4) Action-outcome probes (Without Qwen!)
     res_act_ridge = _dual_ridge_action_probe_cv(feats_vec, labels_lat, n_goals=n_goals)
+    res_act_ridge_full = _dual_ridge_action_probe_cv(
+        feats_full, labels_lat, n_goals=n_goals, standardize_per_feature=False
+    )
     res_act_mlp = None
     if run_torch_mlp:
         try:
@@ -367,9 +455,13 @@ def evaluate_vjepa_feature_probes(
     return {
         "n_lateral_histories": len(labels_lat),
         "obs_direction": res_dir,
+        "obs_direction_full_tokens": res_dir_full,
         "obs_speed": res_spd,
+        "obs_speed_full_tokens": res_spd_full,
         "obs_rotation": res_rot,
+        "obs_rotation_full_tokens": res_rot_full,
         "action_ridge_probe": res_act_ridge,
+        "action_ridge_probe_full_tokens": res_act_ridge_full,
         "action_mlp_probe": res_act_mlp,
     }
 
@@ -380,44 +472,86 @@ def run_vjepa_dev_probes(
     *,
     out_dir: Path | None = None,
     pool_grid: int | None = None,
-    hub_revision: str = "main",
+    hub_revision: str | None = None,
+    modes: tuple[str, ...] = VALID_CLIP_MODES,
 ) -> dict[str, Any]:
-    """Compare frozen V-JEPA 2.1 full-clip probes vs. repeated-last-frame single-image probes on `split_name`."""
+    """Compare frozen V-JEPA 2.1 across all available temporal interventions (`full`, `repeat_last`, `repeat_first`, `shuffle_frames`, `reverse_frames`)."""
     ds_dir = get_dataset_dir(cfg, out_dir=out_dir)
+    manifest = load_split_manifest(ds_dir, split_name)
+    expected_hids = {str(r["history_id"]) for r in manifest}
     labels_path = ds_dir / "splits" / split_name / "labels.jsonl"
     labels = [json.loads(ln) for ln in labels_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     n_goals = len(cfg["goals"])
 
-    key_full = compute_vision_cache_key(cfg, split_name, clip_mode="full", pool_grid=pool_grid, hub_revision=hub_revision)
-    feats_full, meta_full = load_vision_cache(ds_dir / "features" / key_full)
-    rep_full = evaluate_vjepa_feature_probes(feats_full, labels, n_goals=n_goals)
+    by_mode: dict[str, Any] = {}
+    feats_by_mode: dict[str, dict[str, np.ndarray]] = {}
+    meta_full: dict[str, Any] | None = None
 
-    key_last = compute_vision_cache_key(
-        cfg, split_name, clip_mode="repeat_last", pool_grid=pool_grid, hub_revision=hub_revision
-    )
-    last_dir = ds_dir / "features" / key_last
-    rep_last = None
-    if (last_dir / "index.json").exists():
-        feats_last, _ = load_vision_cache(last_dir)
-        rep_last = evaluate_vjepa_feature_probes(feats_last, labels, n_goals=n_goals)
+    for mode in modes:
+        cdir = resolve_vision_cache_dir(
+            cfg,
+            split_name,
+            out_dir=out_dir,
+            clip_mode=mode,
+            pool_grid=pool_grid,
+            hub_revision=hub_revision,
+        )
+        if not (cdir / "index.json").exists():
+            if mode == "full":
+                raise FileNotFoundError(f"Required 'full' vision cache not found at {cdir}")
+            continue
+        feats_m, meta_m = load_vision_cache(cdir, verify_checksums=True, expected_history_ids=expected_hids)
+        if mode == "full":
+            meta_full = meta_m
+        feats_by_mode[mode] = feats_m
+        # Run full PyTorch MLP action probe on `full` (and fast dual-Ridge probes on all modes)
+        by_mode[mode] = evaluate_vjepa_feature_probes(
+            feats_m, labels, n_goals=n_goals, run_torch_mlp=(mode == "full")
+        )
 
-    dir_full = rep_full["obs_direction"]["balanced_accuracy"]
-    dir_last = rep_last["obs_direction"]["balanced_accuracy"] if rep_last else None
-    dir_gain_pp = (
-        round(100.0 * (dir_full - dir_last), 2)
-        if (dir_full is not None and dir_last is not None)
-        else None
-    )
+    assert meta_full is not None
+    # Cross-mode temporal reversal check: train on `full`, test on `reverse_frames`
+    time_reversal_flip = None
+    if "full" in feats_by_mode and "reverse_frames" in feats_by_mode:
+        lat_recs = [r for r in labels if r["pair_kind"] == "lateral" and r["history_id"] in feats_by_mode["full"]]
+        Xf_sum = np.stack([summarize_vjepa_clip_feature(feats_by_mode["full"][r["history_id"]]) for r in lat_recs])
+        Xr_sum = np.stack(
+            [summarize_vjepa_clip_feature(feats_by_mode["reverse_frames"][r["history_id"]]) for r in lat_recs]
+        )
+        Xf_tok = np.stack([flatten_vjepa_tokens(feats_by_mode["full"][r["history_id"]]) for r in lat_recs])
+        Xr_tok = np.stack([flatten_vjepa_tokens(feats_by_mode["reverse_frames"][r["history_id"]]) for r in lat_recs])
+        y_up = np.asarray([bool(r["obs_labels"]["moving_up"]) for r in lat_recs], dtype=bool)
+        rids = [r["root_id"] for r in lat_recs]
+        time_reversal_flip = {
+            "summary_4d": _dual_ridge_cross_eval_flip(Xf_sum, Xr_sum, y_up, rids),
+            "full_144_tokens": _dual_ridge_cross_eval_flip(
+                Xf_tok, Xr_tok, y_up, rids, standardize_per_feature=False
+            ),
+        }
+
+    def _gain(base_mode: str, key: str = "obs_direction") -> float | None:
+        if "full" not in by_mode or base_mode not in by_mode:
+            return None
+        v_full = by_mode["full"][key]["balanced_accuracy"]
+        v_base = by_mode[base_mode][key]["balanced_accuracy"]
+        if v_full is None or v_base is None:
+            return None
+        return round(100.0 * (v_full - v_base), 2)
 
     out = {
         "dataset_dir": str(ds_dir),
         "split": split_name,
-        "cache_key_full": key_full,
+        "cache_key_full": meta_full["cache_key"],
+        "checkpoint_sha256": meta_full.get("checkpoint_sha256", ""),
         "d_vis": meta_full["d_vis"],
         "n_visual_tokens": meta_full["n_visual_tokens"],
-        "full_clip": rep_full,
-        "repeat_last_frame": rep_last,
-        "direction_gain_over_repeat_last_pp": dir_gain_pp,
+        "modes": by_mode,
+        "full_clip": by_mode.get("full"),
+        "repeat_last_frame": by_mode.get("repeat_last"),
+        "direction_gain_over_repeat_last_pp": _gain("repeat_last"),
+        "direction_gain_over_repeat_first_pp": _gain("repeat_first"),
+        "direction_gain_over_repeat_first_full_tokens_pp": _gain("repeat_first", "obs_direction_full_tokens"),
+        "time_reversal_flip_check": time_reversal_flip,
     }
     (ds_dir / f"vjepa_probe_{split_name}.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     return out

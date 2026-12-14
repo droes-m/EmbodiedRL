@@ -645,12 +645,14 @@ def run_smoke_test(
     import torch.nn.functional as F
 
     from embodied_rl.b1.dataset import get_dataset_dir
-    from embodied_rl.b1.vision import compute_vision_cache_key, load_vision_cache
+    from embodied_rl.b1.vision import load_split_manifest, load_vision_cache, resolve_vision_cache_dir
 
     torch.manual_seed(seed)
     ds_dir = get_dataset_dir(cfg, out_dir=out_dir)
-    cache_key = compute_vision_cache_key(cfg, split_name, clip_mode="full")
-    feats, vis_meta = load_vision_cache(ds_dir / "features" / cache_key)
+    manifest = load_split_manifest(ds_dir, split_name)
+    expected_hids = {str(r["history_id"]) for r in manifest}
+    cache_dir = resolve_vision_cache_dir(cfg, split_name, out_dir=out_dir, clip_mode="full")
+    feats, vis_meta = load_vision_cache(cache_dir, verify_checksums=True, expected_history_ids=expected_hids)
     labels_path = ds_dir / "splits" / split_name / "labels.jsonl"
     labels = [json.loads(ln) for ln in labels_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     lat_labels = [r for r in labels if r["pair_kind"] == "lateral" and r["history_id"] in feats]
