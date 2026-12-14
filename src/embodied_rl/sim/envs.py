@@ -485,7 +485,7 @@ def _build_arm3d_xml(
       <compiler angle="radian"/>
       <option timestep="{PHYSICS_DT}" integrator="implicitfast" gravity="0 0 -9.81" cone="elliptic" impratio="5"/>
       <visual>
-        <global offwidth="360" offheight="270"/>
+        <global offwidth="512" offheight="512"/>
         <headlight diffuse="0.7 0.7 0.7" ambient="0.35 0.35 0.35" specular="0.2 0.2 0.2"/>
       </visual>
       <asset>
@@ -495,6 +495,7 @@ def _build_arm3d_xml(
       <worldbody>
         <light pos="0.4 -0.5 1.3" dir="-0.2 0.3 -1" diffuse="0.9 0.9 0.9"/>
         <camera name="iso" pos="0.72 -0.62 0.52" xyaxes="0.65 0.76 0.0 -0.34 0.29 0.89"/>
+        <camera name="side_cam" pos="0.38 -0.58 0.16" xyaxes="1.0 0.0 0.0 0.0 0.22 0.975" fovy="46"/>
         <geom name="floor" type="plane" pos="0 0 0" size="1.5 1.5 0.05" material="floor_mat" contype="1" conaffinity="1"/>
         <geom name="pedestal" type="cylinder" pos="0 0 0.09" size="0.055 0.09" rgba="0.35 0.40 0.50 1" contype="0" conaffinity="0"/>
         {target_xml}

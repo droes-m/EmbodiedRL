@@ -1,85 +1,84 @@
-# EmbodiedRL × V-JEPA 2.1 — Code-Conditioned Imagination World Model (Level 2 Plan)
+# EmbodiedRL × V-JEPA 2 / 2.1 — Camera- & Embodiment-Agnostic Code-Conditioned World Model (Level 2 Plan)
 
-> **Core Thesis:** A language model writing robot control code should be able to **imagine what its code will look like in the physical world before executing it**, execute it, and **compare reality against its own imagination** in a calibrated latent video space (`V-JEPA 2.1`).
+> **Core Thesis:** A language model writing robot control code should be able to **imagine what its code will look like in the physical world before executing it**, execute it, and **compare reality against its own imagination** in a calibrated latent video space (`V-JEPA 2 / 2.1`) — **agnostic to camera angle, number of camera views ($C \ge 1$), and robot embodiment**.
 
 ---
 
 ## 1. Scientific Context & Verified 2025–2026 Grounding
 
-This design builds directly on four primary empirical findings from 2025–2026:
+This design builds directly on four primary empirical findings from 2025–2026 (plus an internal adversarial audit):
 
 1. **V-JEPA 2 & V-JEPA 2.1** (`arXiv:2506.09985`, `arXiv:2603.14482`, `facebookresearch/vjepa2`, MIT / Apache-2.0):
-   - Frozen `V-JEPA 2.1 ViT-L` (~300M params, **~0.65 GB BF16**) trained with *Dense Predictive Loss* and *Deep Self-Supervision* achieves **+20 points** real-robot grasping gain over V-JEPA 2-AC and preserves fine local 3D geometry.
-   - Fits comfortably alongside `Qwen3-4B` on a single **24 GB Colab Pro L4** (~11–13 GB inference; ~19 GB peak training with phased ~150 ms CPU offload).
+   - Frozen `V-JEPA 2 ViT-L` (`facebook/vjepa2-vitl-fpc64-256`, native HF `transformers`) and `V-JEPA 2.1 ViT-L` (`vjepa2_1_vit_large_384`, PyTorch Hub; +20 pts grasping gain via Dense Predictive Loss) occupy only **~0.65 GB BF16** — fitting cleanly alongside `Qwen3-4B` on a single **24 GB Colab Pro L4** (~19 GB peak training with phased CPU offload).
+   - **Causal Motion Encoding (Audit P0-5):** Rather than static frame duplicates `[f_t, f_t]` (which strip V-JEPA's temporal advantage) or full-clip encoding (which leaks future frames because `VJEPA2RopeAttention` is non-causal), we feed **causal 2-frame motion pairs `[f_{max(0, t-1)}, f_t]`** with `do_center_crop=False` so every frame token carries genuine optical motion with **strict zero future leakage**.
 2. **Horizon Limits of Latent World Models** (`arXiv:2609.39235`, Meta-World MuJoCo & BridgeData V2):
-   - Action-conditioned JEPA predictors rank actions reliably only for **5–10 control steps**, collapsing beyond 16–53 steps even at 81× predictor scale.
-   - Pairing a short-horizon JEPA world model with a higher-level planner lifts success from **23% → 76%**. In our system, **`Qwen3-4B` writes the 300-step Python controller** (solving the horizon limit), while **V-JEPA 2.1 models the visual-physical consequences**.
+   - Action-conditioned JEPA predictors plan reliably only over **5–10 control steps**, collapsing beyond 16–53 steps. Pairing a short-horizon JEPA world model with a higher-level planner lifts success from **23% → 76%**. Here, **`Qwen3-4B` plans the 300-step Python controller**, while **V-JEPA models the visual-physical consequences**.
 3. **Appearance Confounders in Latent Surprise** (`arXiv:2611.01815`, NeurIPS 2026 Workshop):
-   - Raw uncalibrated V-JEPA prediction error can be confounded by lighting/texture shifts or static frames.
-   - **Mandatory safeguard:** Every Gate 1 benchmark includes a **lighting/appearance-jitter control split** and compares normalized relative residuals (`||z_real - z_hat|| / (||z_real - z_prev|| + eps)`) rather than naive raw L1 alone.
+   - Raw global V-JEPA prediction error can be confounded by lighting/texture shifts or static frames.
+   - **Mandatory safeguard:** Gate 1 evaluates strictly **1-to-1 paired held-out `val_clean` vs. `val_appearance_ctrl`** (zero train overlap, randomizing `<headlight>`, directional light, floor tint, AND mild per-frame illumination flicker) plus **camera-pose jitter (`±2.5 cm`, `±3.5°`)**.
 4. **Why No Raw Projector-to-LLM (`88.5M` pair trap):**
-   - V-JEPA 2's Video-QA projector required **88.5M** video-text pairs (`arXiv:2506.09985`). Instead of training an ungrounded visual-to-LLM projector from scratch, **Level 2 predicts V-JEPA 2.1 video latents *from* `Qwen3-4B` code representations** (aligned in spirit with VL-JEPA, `arXiv:2512.10942`), which is directly supervised by every simulated rollout we execute!
+   - Instead of training a data-hungry visual-to-LLM projector (`arXiv:2506.09985`), **Level 2 predicts multi-view V-JEPA video latents *from* `Qwen3-4B` code representations** (aligned with VL-JEPA `arXiv:2512.10942`), self-supervised by every simulated rollout we execute.
 
 ---
 
-## 2. Level 2 Architecture: Code-Conditioned Imagination + Action-Conditioned Control
+## 2. Camera-Count & Camera-Angle Agnostic Architecture
+
+To ensure the world model transfers seamlessly across arbitrary camera setups (`C = 1, 2, 3, ...` cameras at arbitrary angles — just like embodiment agnosticism):
+
+- **Realistic Default Multi-Camera Setup (`--cameras wrist_cam side_cam` or `wrist_cam iso`):**
+  - `wrist_cam` (*eye-in-hand*, attached to the robot wrist): captures high-resolution XY alignment directly along the peg tip — 100% realistic on real hardware (DROID / ALOHA / SO-101).
+  - `side_cam` (fixed table-level orthogonal view) & `iso` (fixed overview): capture true Z-height and rim contact without monocular depth ambiguity.
+  - `socket_closeup` (mocap-attached oracle view) is kept strictly as an optional upper-bound diagnostic camera.
+- **Set-Based Multi-View Fusion (Zero Hardcoded Camera Count):**
+  - Every available camera $c \in \{1, \dots, C\}$ produces 5 spatial-quadrant tokens `z_{t,c} ∈ R^{5 × D_v}` (global + 2×2 grid).
+  - Shared projection weights + spatial-quadrant embeddings (NO fixed camera-slot index!) allow **permutation-invariant cross-view attention** across any number of views $C \ge 1$.
+  - **Camera-pose jitter** during training (`±2.5 cm`, `±3.5°` on fixed cameras) prevents overfitting to any fixed angle, and Gate 1 tests **unseen camera subsets** (e.g., trained on `{wrist_cam, side_cam, iso}`, tested on 1 view or held-out angle).
 
 ```mermaid
 flowchart LR
-    subgraph DREAM["1. IMAGINE (Before Acting)"]
-        C["Qwen3-4B Hidden State\n(Generated Controller Code)\n+ Initial Frame z_0"] --> HEAD["Model 2A: 20M Code-to-JEPA\nImagination Head"]
-        HEAD --> ZHAT_C["Predicted Video Trajectory\nz_hat_code(t1, t2, ..., tK)"]
+    subgraph DREAM["1. IMAGINE (Before Acting — Arbitrary C Views)"]
+        C["Qwen3-4B Physical-Prompt Hidden State\n(Generated Controller Code)\n+ Initial Set {z_{0,c}} (c=1..C)"] --> HEAD["Model 2A: Set-Attention\nCode-to-JEPA Imagination Head"]
+        HEAD --> ZHAT_C["Per-View Imagined Video\nz_hat_code(t1..tK, c=1..C)"]
     end
 
-    subgraph ACT["2. ACT & WATCH (MuJoCo / Real Camera)"]
-        C -->|"Execute in Sandbox"| SIM["3D MuJoCo Arm\n(iso + socket_closeup + wrist_cam\n@ 5 Hz, 256x256)"]
-        SIM -->|"Frozen V-JEPA 2.1 ViT-L"| ZREAL["True Video Latents\nz_real(t1, t2, ..., tK)"]
+    subgraph ACT["2. ACT & WATCH (Multi-Camera 5 Hz)"]
+        C -->|"Decoupled Sim -> Render"| SIM["3D MuJoCo Arm\n(wrist_cam + side_cam + iso\n@ 5 Hz, 256x256 / 384x384)"]
+        SIM -->|"Causal [f_{t-1}, f_t]\nFrozen V-JEPA 2 / 2.1"| ZREAL["True Multi-View Latents\nz_real(t1..tK, c=1..C)"]
     end
 
-    subgraph COMPARE["3. COMPARE & LEARN"]
-        ZHAT_C --> ERR["Calibrated Imagination Error\n+ Spatial Patch Localization\n+ Latent Goal Distance"]
+    subgraph COMPARE["3. COMPARE & DIAGNOSE"]
+        ZHAT_C --> ERR["Calibrated Imagination Error\n(Model 2A + Model 2B-Free)\n+ Linear Snag Probe (2B-Full)"]
         ZREAL --> ERR
         ERR -->|"Self-supervised update"| HEAD
         ERR -->|"Camera-only diagnosis\nfor Turn-2 repair / RLVR"| C
     end
 ```
 
-### Head-to-Head Comparison Built into Gate 1 (Zero Extra Data)
-Because `scripts/collect_vjepa_dataset.py` records **both** the exact `controller_code` **and** the executed 5 Hz `(frames, macro_actions)` on every episode, Gate 1 trains and compares **two models on identical cached `V-JEPA 2.1 ViT-L` latents**:
-
-- **Model 2A — Direct Code-to-JEPA Imagination Head (Pure Level 2):**
-  - Input: initial visual latent $z_0$ + pooled/cross-attended `Qwen3-4B` hidden states of the Python controller code.
-  - Output: predicted future V-JEPA 2.1 trajectory $\hat{z}_{\text{code}}(t_1, \dots, t_K)$ (e.g., $K = 8$ keyframes spanning 0–6s) + predicted outcome head (success / rim-snag / stall / overshoot).
-  - *Capability:* Pre-execution mental simulation — score/reject bad candidate controllers in ~50 ms **before the robot moves**.
-- **Model 2B — Action-Conditioned JEPA Predictor (Control / Fallback):**
-  - Input: $(z_t, a_t)$ where $a_t = \sum_{10\text{ steps}} \Delta\text{xyz}$ (5 Hz macro-action).
-  - Output: $\hat{z}_{t+1}$ trained with 1-step + 3-step rollout L1 loss (~20M causal Transformer).
-  - *Capability:* Step-level physical anomaly & contact-snag localization without privileged force sensors.
-
 ---
 
-## 3. Mandatory Anti-Cheating & Camera Prerequisites
+## 3. Anti-Leakage & Anti-Paradox Experimental Safeguards (Audit P0-1 to P0-5)
 
-1. **Close-Up Camera Geometry (`src/embodied_rl/sim/envs.py`):**
-   - `iso` (~1.0 m away) renders a 4–6 mm peg clearance as only 1–2 pixels at `256×256`.
-   - Added mocap-attached **`socket_closeup`** (~20 cm from socket/target rim → 4–6 mm clearance spans ~7–10 pixels) plus **`wrist_cam`** (eye-in-hand) with **zero physics change** (`state_hash()` bit-identical).
-2. **Counterfactual Bug Pairs (Anti-Keyword-Cheating Test):**
-   - A naive `Code → Video` model could cheat by memorizing surface keywords (`"spiral" → success`).
-   - `scripts/collect_vjepa_dataset.py` generates **matched counterfactual pairs** on the exact same `(task_seed, physics_params)` — e.g.:
-     - `ref_tactile` (solves peg-in-hole) vs. `cf_inverted_dz` (identical code with `+dz` sign flip — flies upward!)
-     - `ref_tactile` vs. `cf_no_search` (identical code with lateral search disabled — snags on socket rim!)
-     - `ref_reach` vs. `cf_overgain` (identical code with 8× unstable gain — oscillates wildly!)
-   - **Hard requirement:** Model 2A must distinguish counterfactual pairs on unseen seeds — proving physical code understanding rather than keyword matching.
-3. **Appearance-Randomization Control (`arXiv:2611.01815`):**
-   - Re-renders held-out episodes with randomized light position/diffuse intensity and floor RGB tint while keeping physics identical. Calibrated surprise must fire on **rim snags**, NOT lighting changes.
+1. **Zero Code Leakage in Model 2A (Audit P0-1):**
+   - Procedural controller + surgical-mutation generator creates **250+ distinct Python programs** (varying gains, damping, phase thresholds, search spirals, helper structures, and 8 distinct bug families) PLUS any harvested real `Qwen3-4B` rollouts (`--llm-bank`).
+   - Strict **`code_sha256` held-out split** (`val_unseen_code`): NO controller program in `val_unseen_code` ever appears in `train`!
+   - Mandatory **Random-Code-Embedding Sanity Check:** replacing `Qwen3-4B` embeddings with random Gaussian vectors per `code_sha256` MUST score `~0.50` AUROC / `~50%` pair ranking on `val_unseen_code`.
+   - Mandatory **`z_hat.detach()` Visual-Imagination Probe:** verifies that imagined latents `z_hat` themselves encode physical outcomes rather than a text-only shortcut bypassing visual imagination.
+2. **Zero Leakage in `appearance_ctrl` (Audit P0-2):**
+   - `appearance_ctrl` episodes are generated **exclusively as 1-to-1 paired duplicates of held-out `val` episodes** (asserting 0 overlap with `train`) with randomized `<headlight>`, directional light, floor tint, camera-pose jitter, and per-frame illumination flicker.
+3. **Solving the "Trained-on-Snags" Paradox in Model 2B (Audit P0-3):**
+   - **Model 2B-Full** (trained on ALL transitions): evaluates **3-step rollout L1 accuracy** (sliding causal windows `L=5` with positional encoding) + a **linear snag probe** on frozen `(z_t, z_{t+1}, a_t)`.
+   - **Model 2B-Free** (trained strictly on **free-space non-contact** transitions `in_contact == 0 and rim_snag == 0`): ALWAYS imagines unobstructed downward motion when `a_z < 0`, guaranteeing a sharp, persistent surprise spike on real rim snags!
+4. **Symmetric, Contact-Verified Snag Evaluation (Audit P1-1):**
+   - `rim_snag = 1` strictly requires **real contact force** (`||ee_force|| > 1.0 N` or `Fz > 0.5 N`) while stalled near the rim under `a_z < -0.10` (zero mid-air false positives).
+   - Both V-JEPA calibrated surprise and Pixel-Diff are evaluated symmetrically (both ungated and `down_cmd`-gated).
 
 ---
 
 ## 4. Phased Decision Gates & Colab Pro L4 Budget (`~16–24 CUs` Total)
 
-| Gate | Objective | Compute Budget (L4) | Hard GO / NO-GO Criteria |
+| Gate | Objective | Budget (L4) | Hard GO / NO-GO Criteria |
 |---|---|---|---|
-| **Gate 0 (Local M5)** | `socket_closeup` + `wrist_cam` cameras + `scripts/collect_vjepa_dataset.py` verified with `--dry-run` & `pytest` | **0 CUs** (local) | Bit-identical physics determinism; crisp `256×256` multi-view frames; counterfactual pairs show distinct outcomes (`reward_delta >= 1.0`). |
-| **Gate 1 (Colab L4)** | Collect 2,000 episodes (harvested LLM rollouts + parametric + counterfactuals), cache `V-JEPA 2.1 ViT-L` latents, train **Model 2A** vs **Model 2B** vs **DINOv2-L** vs **Pixel-Diff** | **~2–3 CUs** (~45 min) | **2B GO:** 3-step rollout L1 beats persistence by `>=40%`; rim-snag AUROC `>=0.85` with `<10%` degradation under lighting jitter. **2A GO:** Counterfactual pair ranking accuracy `>=75%` and pre-execution failure AUROC `>=0.80` on unseen code. |
-| **Gate 2 (Colab L4)** | Zero-shot camera-only Turn-2 diagnosis + pre-execution Best-of-4 "dream filtering" on frozen `Qwen3-4B` (hiding privileged `ee_force`/`hole_pos`) | **~3–5 CUs** | V-JEPA 2.1 visual imagination beats Pixel-Diff by `>=+15%` Turn-2 repair under randomized lighting and recovers `>=60%` of the gap to privileged MuJoCo telemetry; Model 2A dream-filter beats random selection by `>=+15%`. |
-| **Gate 3 (Colab L4)** | Closed-loop MT-GRPO (`Qwen3-4B` BF16 LoRA) + online self-supervised `Imagination Head` updates using phased CPU offload (~19 GB peak VRAM) | **~10–15 CUs** | Matches `>=85%` of privileged-telemetry `test_ood` success using strictly camera-based feedback, with zero reward hacking (RLVR rewards remain strictly task-grounded on `eval_seeds`). |
+| **Gate 0 (Local M5)** | Multi-camera (`wrist_cam`, `side_cam`, `iso`), `512×512` framebuffer, procedural 250+ code generator, decoupled sim-then-render, zero-leakage tests | **0 CUs** | All unit tests pass; 0 `code_sha256` overlap in `unseen_code`; 0 train overlap in `appearance_ctrl`; camera-count-agnostic forward passes (`C=1, 2, 3`). |
+| **Gate 1 (Colab L4)** | Collect 1,500–2,000 multi-view episodes on-VM, cache causal `V-JEPA 2` / `V-JEPA 2.1` vs `DINOv2-L` latents, train **Model 2A**, **Model 2B-Full**, **Model 2B-Free** | **~2–3 CUs** (~45 min) | **2B-Full GO:** 3-step rollout L1 beats persistence by `>=40%`. **2B-Free GO:** rim-snag AUROC `>=0.85` (beating Pixel-Diff under flicker) with `<=0.10` drop on paired `appearance_ctrl`. **2A GO (on `unseen_code`!):** counterfactual pair ranking `>=75%`, pre-exec AUROC `>=0.80`, random-code sanity `~0.50`. |
+| **Gate 2 (Colab L4)** | Zero-shot camera-only Turn-2 diagnosis + pre-execution Best-of-4 "dream filtering" on frozen `Qwen3-4B` (hiding privileged `ee_force`/`hole_pos`) | **~3–5 CUs** | V-JEPA camera-only diagnosis beats Pixel-Diff by `>=+15%` Turn-2 repair under randomized lighting/camera jitter and recovers `>=60%` of the gap to privileged MuJoCo telemetry. |
+| **Gate 3 (Colab L4)** | Closed-loop MT-GRPO (`Qwen3-4B` BF16 LoRA) + online self-supervised `Imagination Head` updates with phased CPU offload (~19 GB peak VRAM) | **~10–15 CUs** | Matches `>=85%` of privileged-telemetry `test_ood` success using strictly camera-based feedback, with zero reward hacking (RLVR rewards stay task-grounded on `eval_seeds`). |

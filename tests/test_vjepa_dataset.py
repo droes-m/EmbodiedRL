@@ -1,4 +1,4 @@
-"""Tests for V-JEPA 2.1 Level-2 prerequisites: close-up cameras, counterfactual pairs, and dataset schema."""
+"""Tests for V-JEPA 2 / 2.1 Level-2 pipeline: multi-camera (incl. side_cam & 384px), zero-leakage splits, and Gate 1."""
 
 from __future__ import annotations
 
@@ -8,105 +8,155 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+import pytest
 
 from embodied_rl.eval.evaluator import evaluate_controller
-from embodied_rl.eval.reference_controllers import REFERENCE_ARM3D_PEG_CODE, REFERENCE_ARM3D_REACH_CODE
 from embodied_rl.sim.envs import make_env
 from embodied_rl.tasks.generator import generate_task
 from embodied_rl.tracking.render import OffscreenMuJoCoRenderer
 
 
-def _load_collector_module():
-    path = Path(__file__).resolve().parents[1] / "scripts" / "collect_vjepa_dataset.py"
-    spec = importlib.util.spec_from_file_location("collect_vjepa_dataset", path)
+def _load_script(name: str):
+    path = Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-def test_arm3d_multicamera_setup_and_256_rendering() -> None:
-    """Verify socket_closeup and wrist_cam exist on both 3D envs and render distinct 256x256 RGB frames."""
+def test_arm3d_multicamera_setup_and_384_rendering() -> None:
+    """Verify iso, side_cam, wrist_cam, and socket_closeup exist and render cleanly up to 384x384."""
     for family in ("arm3d_reach", "arm3d_peg_in_hole"):
         spec = generate_task(family, seed=101, split="val", k_eval_seeds=1)
         env = make_env(spec)
         env.reset(202)
-        for cam in ("iso", "socket_closeup", "wrist_cam"):
+        for cam in ("iso", "side_cam", "wrist_cam", "socket_closeup"):
             cam_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, cam)
             assert cam_id >= 0, f"Missing camera '{cam}' in {family}"
 
-        renderer = OffscreenMuJoCoRenderer(env.model, width=256, height=256, camera="iso")
+        # 384x384 verifies the 512x512 framebuffer bump required for V-JEPA 2.1 (384px)
+        renderer = OffscreenMuJoCoRenderer(env.model, width=384, height=384, camera="wrist_cam")
         try:
-            img_iso = renderer.render(env.data, camera="iso")
-            img_close = renderer.render(env.data, camera="socket_closeup")
             img_wrist = renderer.render(env.data, camera="wrist_cam")
+            img_side = renderer.render(env.data, camera="side_cam")
+            img_iso = renderer.render(env.data, camera="iso")
         finally:
             renderer.close()
 
-        assert img_iso.shape == (256, 256, 3) and img_iso.dtype == np.uint8
-        assert img_close.shape == (256, 256, 3) and img_close.dtype == np.uint8
-        assert img_wrist.shape == (256, 256, 3) and img_wrist.dtype == np.uint8
-        # Distinct viewpoints must produce genuinely different images (not blank or duplicate)
-        assert float(np.mean(np.abs(img_iso.astype(float) - img_close.astype(float)))) > 8.0
-        assert float(np.mean(np.abs(img_close.astype(float) - img_wrist.astype(float)))) > 8.0
+        for arr in (img_wrist, img_side, img_iso):
+            assert arr.shape == (384, 384, 3) and arr.dtype == np.uint8
+        assert float(np.mean(np.abs(img_wrist.astype(float) - img_side.astype(float)))) > 8.0
+        assert float(np.mean(np.abs(img_side.astype(float) - img_iso.astype(float)))) > 8.0
 
 
-def test_counterfactual_variants_produce_distinct_physical_outcomes() -> None:
-    """Surgical 1-line counterfactual bugs must remain valid Python while diverging physically from base."""
-    mod = _load_collector_module()
-    variants = mod.build_counterfactual_variants()
+def test_procedural_counterfactual_bank_diversity_and_physical_divergence() -> None:
+    """Procedural generator produces unique programs whose 1-line surgical bugs diverge physically."""
+    mod = _load_script("collect_vjepa_dataset")
+    bank = mod.build_procedural_controller_bank(n_pairs_per_family=20, seed=42)
 
-    # arm3d_reach: reference solves, inverted-sign counterfactual fails completely
-    reach_spec = generate_task("arm3d_reach", seed=55, split="val", k_eval_seeds=2)
-    ref_r = evaluate_controller(REFERENCE_ARM3D_REACH_CODE, reach_spec)
-    inv_code = dict((name, code) for name, _k, code in variants["arm3d_reach"])["reach_cf_inverted_sign"]
-    inv_r = evaluate_controller(inv_code, reach_spec)
-    assert ref_r.valid and inv_r.valid
-    assert ref_r.mean_reward - inv_r.mean_reward >= 1.0
+    # All 40 programs per family must be distinct strings
+    for fam in ("arm3d_reach", "arm3d_peg_in_hole"):
+        codes = [p["base_code"] for p in bank[fam]] + [p["bug_code"] for p in bank[fam]]
+        assert len(set(codes)) == 40
 
-    # arm3d_peg_in_hole: reference solves, inverted-z counterfactual flies upward and fails
-    peg_spec = generate_task("arm3d_peg_in_hole", seed=55, split="val", difficulty="easy", k_eval_seeds=2)
-    ref_p = evaluate_controller(REFERENCE_ARM3D_PEG_CODE, peg_spec)
-    inv_p_code = dict((name, code) for name, _k, code in variants["arm3d_peg_in_hole"])["peg_cf_inverted_z"]
-    inv_p = evaluate_controller(inv_p_code, peg_spec)
-    assert ref_p.valid and inv_p.valid
-    assert ref_p.mean_reward - inv_p.mean_reward >= 1.0
+    # Verify surgical bug actually flips outcome on arm3d_reach (inverted_sign) and arm3d_peg_in_hole (inverted_z)
+    reach_pair = bank["arm3d_reach"][0]
+    assert reach_pair["bug_kind"] == "inverted_sign"
+    r_spec = generate_task("arm3d_reach", seed=55, split="val", k_eval_seeds=2)
+    r_base = evaluate_controller(reach_pair["base_code"], r_spec)
+    r_bug = evaluate_controller(reach_pair["bug_code"], r_spec)
+    assert r_base.valid and r_bug.valid
+    assert r_base.mean_reward - r_bug.mean_reward >= 1.0
+
+    peg_pair = bank["arm3d_peg_in_hole"][0]
+    assert peg_pair["bug_kind"] == "inverted_z"
+    p_spec = generate_task("arm3d_peg_in_hole", seed=55, split="val", difficulty="easy", k_eval_seeds=2)
+    p_base = evaluate_controller(peg_pair["base_code"], p_spec)
+    p_bug = evaluate_controller(peg_pair["bug_code"], p_spec)
+    assert p_base.valid and p_bug.valid
+    assert p_base.mean_reward - p_bug.mean_reward >= 1.0
 
 
-def test_collect_vjepa_dataset_dry_run_end_to_end(tmp_path) -> None:
-    """End-to-end Gate 0 check: collects counterfactual + appearance-control multi-camera `.npz` episodes."""
-    mod = _load_collector_module()
-    summary = mod.collect_dataset(
+def test_collect_vjepa_dataset_zero_leakage_and_paired_appearance_ctrl(tmp_path) -> None:
+    """End-to-end Gate 0 check: zero code leakage, paired val_appearance_ctrl, contact-gated rim_snag, 4D actions."""
+    col = _load_script("collect_vjepa_dataset")
+    g1 = _load_script("train_vjepa_gate1")
+
+    summary = col.collect_dataset(
         out_dir=tmp_path / "ds",
-        episodes=4,
-        cameras=["socket_closeup", "iso"],
+        episodes=10,
+        cameras=["wrist_cam", "side_cam"],
         img_size=128,
         frame_stride=25,
         runs_root=tmp_path / "empty_runs",
-        appearance_ctrl_frac=0.25,
         seed=42,
     )
-    assert summary["saved_episodes"] == 5  # 4 main (2 counterfactual pairs) + 1 appearance_ctrl
+    assert summary["dropped_episodes"] == 0
     manifest = [json.loads(line) for line in (tmp_path / "ds" / "manifest.jsonl").read_text().splitlines()]
-    assert len(manifest) == 5
-    regimes = {m["regime"] for m in manifest}
-    assert {"counterfactual_base", "counterfactual_bug", "appearance_ctrl"} <= regimes
 
-    # Verify .npz tensor alignment: len(macro_actions) == T - 1
-    first = manifest[0]
-    data = np.load(tmp_path / "ds" / first["npz_file"])
-    T = data["frames_socket_closeup"].shape[0]
-    assert T >= 2
-    assert data["frames_socket_closeup"].shape == (T, 128, 128, 3)
-    assert data["frames_iso"].shape == (T, 128, 128, 3)
-    assert data["macro_actions"].shape == (T - 1, 3)
-    assert data["ee_pos"].shape == (T, 3)
-    assert data["in_contact"].shape == (T,)
-    assert data["rim_snag"].shape == (T,)
+    # Must pass strict zero-leakage split verification!
+    train_recs, val_recs, app_recs = g1.verify_zero_leakage_splits(manifest)
+    assert len(train_recs) >= 4 and len(val_recs) >= 2
+    assert len(app_recs) == len(val_recs)
 
-    # Verify appearance_ctrl preserved exact physics state_hash despite randomized lighting
-    base_ep = manifest[0]
-    app_ep = [m for m in manifest if m["regime"] == "appearance_ctrl"][0]
-    assert app_ep["state_hash"] == base_ep["state_hash"]
-    app_data = np.load(tmp_path / "ds" / app_ep["npz_file"])
-    assert float(np.mean(np.abs(data["frames_iso"].astype(float) - app_data["frames_iso"].astype(float)))) > 2.0
+    # Every appearance_ctrl episode must be 1-to-1 paired with a held-out val episode with identical physics
+    val_by_id = {int(r["episode_id"]): r for r in val_recs}
+    for app in app_recs:
+        src = val_by_id[int(app["source_episode_id"])]
+        assert app["state_hash"] == src["state_hash"]
+        assert app["code_sha256"] == src["code_sha256"]
+        d_src = np.load(tmp_path / "ds" / src["npz_file"])
+        d_app = np.load(tmp_path / "ds" / app["npz_file"])
+        assert float(np.mean(np.abs(d_src["frames_side_cam"].astype(float) - d_app["frames_side_cam"].astype(float)))) > 2.0
+
+    # Verify normalized 4D macro_actions and contact-verified rim_snag
+    for rec in manifest:
+        d = np.load(tmp_path / "ds" / rec["npz_file"])
+        T = d["frames_wrist_cam"].shape[0]
+        assert d["frames_side_cam"].shape == (T, 128, 128, 3)
+        assert d["macro_actions"].shape == (T - 1, 4)
+        if T > 1:
+            assert float(np.max(np.abs(d["macro_actions"][:, :3]))) <= 1.0001
+            assert float(np.min(d["macro_actions"][:, 3])) > 0.0 and float(np.max(d["macro_actions"][:, 3])) <= 1.0001
+        # rim_snag must never fire without real contact!
+        snag_mask = d["rim_snag"] == 1
+        if np.any(snag_mask):
+            has_contact = (d["in_contact"][snag_mask] == 1) | (d["ee_force"][snag_mask, 2] > 0.5)
+            assert bool(np.all(has_contact))
+
+
+def test_vjepa_gate1_guards_metrics_and_leakage_detection() -> None:
+    """Verify AUROC, calibrated surprise, quadrant-grid guard, and zero-leakage assertion enforcement."""
+    g1 = _load_script("train_vjepa_gate1")
+
+    assert g1.compute_auroc(np.array([0, 0, 1, 1]), np.array([0.1, 0.2, 0.8, 0.9])) == 1.0
+    assert g1.compute_auroc(np.array([0, 0, 1, 1]), np.array([0.9, 0.8, 0.2, 0.1])) == 0.0
+    assert abs(g1.compute_auroc(np.array([0, 1]), np.array([0.5, 0.5])) - 0.5) < 1e-6
+
+    z_prev = np.zeros((2, 5, 8), dtype=np.float32)
+    z_hat = np.ones((2, 5, 8), dtype=np.float32) * 0.5
+    _r_ok, cal_ok = g1.calibrated_surprise_score(z_hat + 0.02, z_hat, z_prev)
+    _r_snag, cal_snag = g1.calibrated_surprise_score(z_prev + 0.02, z_hat, z_prev)
+    assert cal_snag > 10.0 * cal_ok
+
+    # Explicit grid guard MUST reject multi-tubelet flattened tensors (e.g. 4*256=1024 patches!)
+    with pytest.raises(ValueError, match="Expected single-tubelet"):
+        g1.pool_spatial_quadrants(np.zeros((1024, 8), dtype=np.float32), expected_grid=16)
+
+    # Zero-leakage checker MUST raise on synthetic code leakage
+    leaky = [
+        {"episode_id": 0, "split": "train", "code_sha256": "abc", "task_seed": 1, "eval_seed": 1},
+        {"episode_id": 1, "split": "val_unseen_code", "code_sha256": "abc", "task_seed": 2, "eval_seed": 2},
+    ]
+    with pytest.raises(AssertionError, match="CODE LEAKAGE"):
+        g1.verify_zero_leakage_splits(leaky)
+
+    # Zero-leakage checker MUST raise on appearance_ctrl leaking a train trajectory
+    leaky_app = [
+        {"episode_id": 0, "split": "train", "code_sha256": "aaa", "task_seed": 1, "eval_seed": 1},
+        {"episode_id": 1, "split": "val_unseen_code", "code_sha256": "bbb", "task_seed": 2, "eval_seed": 2},
+        {"episode_id": 2, "split": "val_appearance_ctrl", "code_sha256": "aaa", "task_seed": 1, "eval_seed": 1},
+    ]
+    with pytest.raises(AssertionError, match="APPEARANCE_CTRL LEAKAGE"):
+        g1.verify_zero_leakage_splits(leaky_app)
