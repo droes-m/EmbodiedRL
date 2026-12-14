@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>EmbodiedRL — Research Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>EmbodiedRL</h1>
+      <span class="subtitle">Gate B1 · RLVR · Live Colab</span>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="b1" id="tabBtnB1">Gate B1</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="rlvr" id="tabBtnRlvr">RLVR Runs</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="colab" id="tabBtnColab">
+        Colab &amp; Logs <span class="live-dot" id="colabLiveDot" hidden></span>
+      </button>
+    </nav>
+
+    <div class="top-controls">
+      <button id="refreshBtn" title="Refresh now">Refresh</button>
+      <button id="toggleBtn" title="Pause or resume auto-polling">Pause</button>
+      <span id="globalStatus" class="status-pill">Connecting…</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- ==================== TAB 1: GATE B1 ==================== -->
+    <section id="panel-b1" class="tab-panel active" role="tabpanel" aria-labelledby="tabBtnB1">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <label for="b1DatasetSelect">Dataset</label>
+          <select id="b1DatasetSelect"></select>
+          <span id="b1DatasetMeta" class="muted-note"></span>
+        </div>
+        <div class="toolbar-group" id="b1QuickBadges"></div>
+      </div>
+
+      <!-- Traffic-light Go / Doubt / Kill Gates -->
+      <section class="gates-grid" id="b1GatesGrid"></section>
+
+      <!-- Week 2: V-JEPA 2.1 5-Mode Probe Matrix -->
+      <section class="card" id="b1ProbeCard">
+        <div class="card-head">
+          <h2>Week 2 — V-JEPA 2.1 5-Mode Temporal Probe Matrix</h2>
+          <div class="card-meta" id="b1ProbeMeta">Awaiting vjepa_probe_dev.json</div>
+        </div>
+        <div id="b1ProbeBody" class="empty-state">Waiting for Colab L4 <code>--probe-only</code> results…</div>
+      </section>
+
+      <!-- Week 1.5: Dataset Audit & Shortcut Verification -->
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <h2>Week 1.5 — Baselines &amp; Headroom</h2>
+            <div class="card-meta" id="b1AuditHeadroomMeta"></div>
+          </div>
+          <div id="b1AuditBaselines" class="empty-state">No audit report for selected dataset.</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Single-Frame Direction Shortcut Curve</h2>
+            <div class="card-meta" id="b1ShortcutMeta">Target ≤ 80% per frame</div>
+          </div>
+          <div id="b1ShortcutChart" class="empty-state">No single-frame curve in audit report.</div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Audit Integrity &amp; Zero-Leakage Checklist</h2>
+          <div class="card-meta" id="b1IntegrityMeta"></div>
+        </div>
+        <div id="b1IntegrityBody" class="empty-state">No audit report loaded.</div>
+      </section>
+
+      <!-- Week 2 Smoke & Week 3-4 B1 Training/OOD -->
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <h2>Week 2 — Qwen3-4B Technical Coupling Smoke</h2>
+            <div class="card-meta" id="b1SmokeMeta">B1.1 / B1.2</div>
+          </div>
+          <div id="b1SmokeBody" class="empty-state">Run <code>run_b1_colab_smoke.sh</code> after Gate 1 passes.</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Week 3–4 — B1 Training, Variants &amp; OOD Scorecard</h2>
+            <div class="card-meta" id="b1TrainMeta"></div>
+          </div>
+          <div id="b1TrainBody" class="empty-state">No Week 3–4 training runs in <code>runs/b1/</code> yet.</div>
+        </section>
+      </div>
+
+      <!-- P2: Interactive Pair & 49-Action Push-Offset Heatmap Inspector -->
+      <section class="card" id="b1InspectorCard">
+        <div class="card-head">
+          <h2>Interactive Pair &amp; 49-Action Push-Offset Inspector</h2>
+          <div class="card-meta" id="b1InspectorMeta">Identical t=0 proof · 70 ms motion · 49 actions</div>
+        </div>
+
+        <div class="inspector-filters">
+          <label>Split <select id="b1SplitSelect"></select></label>
+          <label>Kind
+            <select id="b1KindSelect">
+              <option value="all">All</option>
+              <option value="lateral">Lateral (±vy)</option>
+              <option value="rotation_diag">Rotation diag</option>
+            </select>
+          </label>
+          <label>Shape <select id="b1ShapeSelect"><option value="all">All</option></select></label>
+          <label class="checkbox-label"><input type="checkbox" id="b1DisjointOnly" /> Disjoint only</label>
+          <input type="search" id="b1PairSearch" placeholder="Search root_id…" />
+          <label>Predictions overlay <select id="b1PredRunSelect"><option value="">None (Oracle only)</option></select></label>
+          <div class="pager">
+            <button id="b1PagePrev" type="button">‹ Prev</button>
+            <span id="b1PageInfo" class="muted-note">0 / 0</span>
+            <button id="b1PageNext" type="button">Next ›</button>
+          </div>
+        </div>
+
+        <div class="inspector-layout">
+          <aside class="pair-list" id="b1PairList" aria-label="B1 scenario pairs"></aside>
+          <div class="pair-detail" id="b1PairDetail">
+            <div class="empty-state">Select a pair on the left to inspect its 70 ms RGB history and 49-action heatmap.</div>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ==================== TAB 2: RLVR RUNS ==================== -->
+    <section id="panel-rlvr" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnRlvr">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <label for="runSelect">Primary Run</label>
+          <select id="runSelect"></select>
+          <label for="compareSelect">Compare</label>
+          <select id="compareSelect"><option value="">None</option></select>
+        </div>
+        <div class="toolbar-group">
+          <label class="checkbox-label"><input type="checkbox" id="emaToggle" /> EMA smooth</label>
+          <span id="rlvrStatus" class="muted-note"></span>
+        </div>
+      </div>
+
+      <div class="alert-banner" id="sandboxAlert"></div>
+      <div class="config-strip" id="rlvrConfigStrip" hidden></div>
+      <section class="kpis" id="kpis"></section>
+      <section class="charts" id="charts"></section>
+
+      <section class="card" id="errorCard">
+        <div class="card-head">
+          <h2>Error &amp; Sandbox Health Breakdown</h2>
+          <div class="card-meta" id="errMeta"></div>
+        </div>
+        <div id="errBody" class="empty-state">No crashes recorded.</div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Checkpoint Eval Rollouts (2D / 3D GIFs)</h2>
+          <div class="card-meta" id="gifCount"></div>
+        </div>
+        <div class="media-grid" id="mediaGrid"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Latest Best Controller Code</h2>
+          <div class="card-meta" id="codeMeta"></div>
+        </div>
+        <pre id="bestCode">No rollouts yet.</pre>
+      </section>
+    </section>
+
+    <!-- ==================== TAB 3: COLAB & LOGS ==================== -->
+    <section id="panel-colab" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnColab">
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <h2>Live Gate B1 Colab Pipeline Progress</h2>
+            <div class="card-meta" id="colabStageMeta">Idle</div>
+          </div>
+          <div id="colabStageBody" class="empty-state">No Colab B1 logs or status.json found yet.</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Compute Units Budget Tracker (100 CU Cap)</h2>
+            <div class="card-meta" id="cuBudgetMeta">0.0 / 100.0 CU</div>
+          </div>
+          <div id="cuBudgetBody"></div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Incremental Live Log Tailer</h2>
+          <div class="toolbar-group">
+            <select id="logFileSelect"></select>
+            <input type="search" id="logFilterInput" placeholder="Filter lines (e.g. GateB1|ERROR)…" />
+            <label class="checkbox-label"><input type="checkbox" id="logAutoScroll" checked /> Auto-scroll</label>
+            <span id="logMeta" class="muted-note"></span>
+          </div>
+        </div>
+        <pre id="logViewer" class="log-viewer">Select a log file to stream…</pre>
+      </section>
+    </section>
+  </main>
+
+  <div id="chartTooltip" class="chart-tooltip" hidden></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
