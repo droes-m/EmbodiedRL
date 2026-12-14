@@ -586,17 +586,22 @@ def collect_dataset(
     proc_bank = build_procedural_controller_bank(n_pairs_per_family=n_pairs_per_fam, seed=seed)
     llm_bank = harvest_llm_controllers(runs_root, llm_bank_jsonl=llm_bank_jsonl)
 
-    # Strictly partition procedural template_groups AND harvested LLM controllers into train vs val_unseen_code!
+    # Strictly partition procedural template_groups, HELD-OUT unseen bug kinds, AND harvested LLM controllers!
+    # Holding out `wrong_z_axis` (reach) and `hover_stall` (peg) strictly for val_unseen_code tests genuine
+    # unseen-bug generalization rather than seen bug-syntax recognition (Audit 2 P1-1).
+    val_only_bugs = {"wrong_z_axis", "hover_stall"}
     train_pairs: dict[str, list[dict]] = {}
     val_pairs: dict[str, list[dict]] = {}
     train_llm: dict[str, list[tuple[str, str]]] = {}
     val_llm: dict[str, list[tuple[str, str]]] = {}
 
     for fam in ("arm3d_peg_in_hole", "arm3d_reach"):
-        p_list = list(proc_bank[fam])
-        n_val_p = max(2, int(round(len(p_list) * val_frac)))
-        val_pairs[fam] = p_list[:n_val_p]
-        train_pairs[fam] = p_list[n_val_p:]
+        p_all = list(proc_bank[fam])
+        p_val_unseen_bug = [p for p in p_all if p["bug_kind"] in val_only_bugs]
+        p_other = [p for p in p_all if p["bug_kind"] not in val_only_bugs]
+        n_extra_val = max(1, int(round(len(p_other) * max(0.05, val_frac - 0.12))))
+        val_pairs[fam] = p_val_unseen_bug + p_other[:n_extra_val]
+        train_pairs[fam] = p_other[n_extra_val:]
 
         l_list = list(llm_bank[fam])
         n_val_l = max(1, int(round(len(l_list) * val_frac))) if len(l_list) >= 2 else 0
@@ -608,21 +613,32 @@ def collect_dataset(
 
     def _build_split_jobs(split_name: str, target_n: int, pairs_map: dict, llm_map: dict) -> list[dict]:
         jobs: list[dict] = []
-        pair_counter = 0
+        slot_idx = 0
+        fam_pair_idx = {"arm3d_peg_in_hole": 0, "arm3d_reach": 0}
+        fam_llm_idx = {"arm3d_peg_in_hole": 0, "arm3d_reach": 0}
         families = ["arm3d_peg_in_hole", "arm3d_reach"]
         while len(jobs) < target_n:
-            fam = families[len(jobs) % len(families)]
+            # Alternate families via slot_idx (NOT len(jobs) % 2, which locked onto 1 family when emitting pairs!)
+            fam = families[slot_idx % len(families)]
+            slot_idx += 1
             task_seed = int(rng.integers(1000, 999999))
             eval_seed = int(rng.integers(1000, 999999))
-            diff = "easy" if (fam == "arm3d_peg_in_hole" and len(jobs) % 4 == 0) else "standard"
+            diff = "easy" if (fam == "arm3d_peg_in_hole" and fam_pair_idx[fam] % 4 == 0) else "standard"
             cam_j = int(rng.integers(10000, 999999)) if (camera_jitter_prob > 0 and float(rng.random()) < camera_jitter_prob) else None
 
-            # Emit matched counterfactual pair on ~70% of slots (always on val to ensure strong CF stats!)
-            emit_pair = (len(jobs) + 2 <= target_n) and (split_name == "val_unseen_code" or (pair_counter % 3 != 2))
+            bank = llm_map.get(fam, [])
+            # On val_unseen_code, reserve ~20% of slots for held-out real LLM controllers when available
+            want_llm = bool(bank) and (
+                (split_name == "val_unseen_code" and slot_idx % 5 == 0)
+                or (split_name == "train" and slot_idx % 3 == 0)
+            )
+            emit_pair = (len(jobs) + 2 <= target_n) and (not want_llm)
+
             if emit_pair:
                 p_choices = pairs_map[fam]
-                p = p_choices[pair_counter % len(p_choices)]
-                pid = f"pair_{split_name}_{pair_counter:05d}"
+                p = p_choices[fam_pair_idx[fam] % len(p_choices)]
+                fam_pair_idx[fam] += 1
+                pid = f"pair_{split_name}_{slot_idx:05d}"
                 for role, pname, pcode in (
                     ("counterfactual_base", p["base_name"], p["base_code"]),
                     ("counterfactual_bug", p["bug_name"], p["bug_code"]),
@@ -636,27 +652,29 @@ def collect_dataset(
                             "difficulty": diff,
                             "policy_name": pname,
                             "template_group": p["template_group"],
+                            "bug_kind": None if role == "counterfactual_base" else p["bug_kind"],
                             "regime": role,
                             "pair_id": pid,
                             "code": pcode,
                             "appearance_jitter_seed": None,
                             "camera_jitter_seed": cam_j,
                             "per_frame_flicker": False,
-                            "source_job_idx": None,
                         }
                     )
-                pair_counter += 1
             else:
-                bank = llm_map.get(fam, [])
                 if bank:
-                    pname, pcode = bank[pair_counter % len(bank)]
+                    pname, pcode = bank[fam_llm_idx[fam] % len(bank)]
+                    fam_llm_idx[fam] += 1
                     regime = "harvested_llm"
                     tgrp = f"llm_{hashlib.sha256(pcode.encode('utf-8')).hexdigest()[:10]}"
+                    bkind = None
                 else:
-                    p = pairs_map[fam][pair_counter % len(pairs_map[fam])]
+                    p = pairs_map[fam][fam_pair_idx[fam] % len(pairs_map[fam])]
+                    fam_pair_idx[fam] += 1
                     pname, pcode = p["bug_name"], p["bug_code"]
                     regime = "procedural_bug"
                     tgrp = p["template_group"]
+                    bkind = p["bug_kind"]
                 jobs.append(
                     {
                         "split": split_name,
@@ -666,16 +684,15 @@ def collect_dataset(
                         "difficulty": diff,
                         "policy_name": pname,
                         "template_group": tgrp,
+                        "bug_kind": bkind,
                         "regime": regime,
                         "pair_id": None,
                         "code": pcode,
                         "appearance_jitter_seed": None,
                         "camera_jitter_seed": cam_j,
                         "per_frame_flicker": False,
-                        "source_job_idx": None,
                     }
                 )
-                pair_counter += 1
         return jobs
 
     train_jobs = _build_split_jobs("train", n_train_target, train_pairs, train_llm)
@@ -720,6 +737,7 @@ def collect_dataset(
                     "npz_file": npz_rel,
                     "policy_name": job["policy_name"],
                     "template_group": job["template_group"],
+                    "bug_kind": job.get("bug_kind"),
                     "regime": job["regime"],
                     "pair_id": job["pair_id"],
                     "cameras": cameras,
@@ -744,14 +762,15 @@ def collect_dataset(
             if eid is not None:
                 saved_val_records.append((eid, job))
 
-        # Paired appearance_ctrl duplicates: STRICTLY 1-to-1 copies of held-out `val_unseen_code` episodes!
+        # Paired appearance_ctrl duplicates: STRICTLY 1-to-1 copies of held-out `val_unseen_code` episodes
+        # preserving exact physics AND exact `camera_jitter_seed` so lighting/flicker invariance is unconfounded!
         for src_eid, src_job in saved_val_records:
             app_job = dict(src_job)
             app_job["split"] = "val_appearance_ctrl"
             app_job["regime"] = "appearance_ctrl"
             app_job["pair_id"] = f"app_{src_eid:05d}"
             app_job["appearance_jitter_seed"] = int(rng.integers(10000, 999999))
-            app_job["camera_jitter_seed"] = int(rng.integers(10000, 999999))
+            app_job["camera_jitter_seed"] = src_job["camera_jitter_seed"]
             app_job["per_frame_flicker"] = True
             _run_and_save(app_job, source_episode_id=src_eid)
 

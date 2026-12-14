@@ -239,8 +239,9 @@ def extract_multiview_vision_latents(
         img_target = 256
         expected_grid = 16
     elif backbone == "vjepa2_1_hub":
+        # Keep Meta hub VisionTransformer in fp32 and run under torch.autocast("cuda", bf16) to avoid RoPE dtype mismatch
         loaded = torch.hub.load("facebookresearch/vjepa2", "vjepa2_1_vit_large_384")
-        model = (loaded[0] if isinstance(loaded, tuple) else loaded).to(device=device, dtype=dtype).eval()
+        model = (loaded[0] if isinstance(loaded, tuple) else loaded).to(device=device).eval()
         img_target = 384
         expected_grid = 24
     elif backbone == "dinov2_hf":
@@ -291,8 +292,10 @@ def extract_multiview_vision_latents(
                         else model(pixel_values_videos=x).last_hidden_state
                     )
                 else:
-                    # Meta vjepa2 hub expects (B, C, T, H, W)
-                    out = model(x.permute(0, 2, 1, 3, 4))
+                    # Meta vjepa2 hub expects (B, C, T, H, W) under autocast
+                    x_hub = x.permute(0, 2, 1, 3, 4).float()
+                    with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=(device == "cuda")):
+                        out = model(x_hub)
                     if hasattr(out, "last_hidden_state"):
                         out = out.last_hidden_state
                 out_np = out.float().cpu().numpy()
@@ -717,8 +720,8 @@ def build_model_2b(d_vis: int, act_dim: int = 4, hidden_dim: int = 384, max_len:
             a_exp = a_seq.unsqueeze(2).expand(B, L, C, -1)
             x = torch.cat([z_seq.reshape(B, L, C, Q * D), a_exp], dim=-1)
             h = self.view_in(x)  # (B, L, C, H)
-            if C > 1:
-                h = self.cross_view(h.reshape(B * L, C, -1)).reshape(B, L, C, -1)
+            # Always run cross_view even when C == 1 so FFN + LayerNorm distribution matches C >= 2!
+            h = self.cross_view(h.reshape(B * L, C, -1)).reshape(B, L, C, -1)
             t_ids = torch.arange(L, device=z_seq.device) % self.time_emb.num_embeddings
             h = h + self.time_emb(t_ids).view(1, L, 1, -1)
             # Causal temporal pass per camera stream (B*C, L, H)
@@ -877,7 +880,8 @@ def train_and_eval_model_2b(
         opt_p = torch.optim.AdamW(lin_probe.parameters(), lr=1e-3, weight_decay=1e-2)
         xt = torch.from_numpy(X_tr_pr).to(device)
         yt = torch.from_numpy(y_tr_pr.astype(np.float32)).to(device)
-        pos_w = torch.tensor([(yt == 0).sum() / max((yt == 1).sum(), 1)], device=device)
+        pos_ratio = float((yt == 0).sum().item()) / max(float((yt == 1).sum().item()), 1.0)
+        pos_w = torch.tensor([pos_ratio], dtype=torch.float32, device=device)
         for _ in range(120):
             loss_p = F.binary_cross_entropy_with_logits(lin_probe(xt).squeeze(-1), yt, pos_weight=pos_w)
             opt_p.zero_grad()
@@ -953,8 +957,12 @@ def train_and_eval_model_2b(
             "persist_3step_l1": _safe_round(p3, 5),
             "pred_3step_l1": _safe_round(m3, 5),
             "rollout_3step_reduction_pct": _safe_round(100.0 * red3, 2),
-            "snag_auroc_free_ungated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_free_ungated))) if y_snag else None,
-            "snag_auroc_free_gated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_free_gated))) if y_snag else None,
+            "snag_auroc_free_ungated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_free_ungated)))
+            if (y_snag and n_win_free > 0)
+            else None,
+            "snag_auroc_free_gated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_free_gated)))
+            if (y_snag and n_win_free > 0)
+            else None,
             "snag_auroc_pixel_ungated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_pix_ungated))) if y_snag else None,
             "snag_auroc_pixel_gated": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_pix_gated))) if y_snag else None,
             "snag_auroc_linear_probe": _safe_round(compute_auroc(np.array(y_snag), np.array(sc_probe))) if sc_probe else None,
@@ -964,6 +972,11 @@ def train_and_eval_model_2b(
 
     val_m = _eval_split(val_recs)
     app_m = _eval_split(app_recs) if app_recs else {}
+    # Also stratify camera-pose robustness cleanly within val_unseen_code (canonical vs camera-jittered)
+    val_cam_canon = [r for r in val_recs if r.get("camera_jitter_seed") is None]
+    val_cam_jit = [r for r in val_recs if r.get("camera_jitter_seed") is not None]
+    cam_canon_m = _eval_split(val_cam_canon) if val_cam_canon else {}
+    cam_jit_m = _eval_split(val_cam_jit) if val_cam_jit else {}
 
     red_ok = (val_m["rollout_3step_reduction_pct"] or 0.0) >= 40.0
     best_val_auroc = val_m.get("snag_auroc_free_gated")
@@ -981,6 +994,8 @@ def train_and_eval_model_2b(
         "train_windows_free": n_win_free,
         "val_clean": val_m,
         "val_appearance_ctrl": app_m,
+        "val_cam_canonical_auroc": cam_canon_m.get("snag_auroc_free_gated"),
+        "val_cam_jittered_auroc": cam_jit_m.get("snag_auroc_free_gated"),
         "appearance_auroc_drop": app_drop,
         "gate1_2b_verdict": "GO" if (red_ok and auroc_ok and app_ok) else "NO-GO",
     }
@@ -1016,7 +1031,9 @@ def write_scorecard_md(report: dict, out_path: Path) -> None:
 | Rim-Snag AUROC — V-JEPA 2B-Free (ungated) | `{vc['snag_auroc_free_ungated']}` | `{va.get('snag_auroc_free_ungated')}` | Symmetric check |
 | Rim-Snag AUROC — Pixel-Diff (ungated) | `{vc['snag_auroc_pixel_ungated']}` | `{va.get('snag_auroc_pixel_ungated')}` | Symmetric check |
 | Rim-Snag AUROC — Linear Probe on Frozen V-JEPA | `{vc['snag_auroc_linear_probe']}` | `{va.get('snag_auroc_linear_probe')}` | Representation quality |
-| Paired Appearance AUROC Drop (`arXiv:2611.01815`) | `{m2b['appearance_auroc_drop']}` | — | `<= 0.10` |
+| Paired Appearance AUROC Drop (same camera pose!) | `{m2b['appearance_auroc_drop']}` | — | `<= 0.10` |
+| Camera-Pose Robustness (canonical vs. ±2.5cm/±3.5° jitter) | `{m2b.get('val_cam_canonical_auroc')}` | `{m2b.get('val_cam_jittered_auroc')}` | Angle agnosticism |
+| Train Windows (Full / Free-Space) | `{m2b['train_windows_full']}` / `{m2b['train_windows_free']}` | — | Sanity check |
 """
     out_path.write_text(md, encoding="utf-8")
 
@@ -1027,7 +1044,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("runs/vjepa_gate1"))
     parser.add_argument("--episodes", type=int, default=1200, help="Auto-collected if dataset-dir has no manifest.")
     parser.add_argument("--cameras", nargs="+", default=["wrist_cam", "side_cam"])
-    parser.add_argument("--img-size", type=int, default=256)
+    parser.add_argument("--img-size", type=int, default=None, help="Defaults to 384 for vjepa2_1_hub, else 256.")
     parser.add_argument("--vision-backbone", choices=["vjepa2_hf", "vjepa2_1_hub", "dinov2_hf"], default="vjepa2_hf")
     parser.add_argument("--llm-model", default="Qwen/Qwen3-4B")
     parser.add_argument("--llm-bank", type=Path, default=None)
@@ -1036,6 +1053,8 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Fast 16-episode / 3-epoch smoke test.")
     args = parser.parse_args()
 
+    if args.img_size is None:
+        args.img_size = 384 if args.vision_backbone == "vjepa2_1_hub" else 256
     if args.dry_run:
         args.episodes = 16
         args.epochs_2a = 3
@@ -1067,19 +1086,27 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     device = _select_device()
     cam_tag = "+".join(args.cameras)
-    cache_path = args.out_dir / f"latents_{args.vision_backbone}_{cam_tag}.pt"
+    llm_tag = args.llm_model.replace("/", "_").replace(":", "_")
+    cache_path = args.out_dir / f"latents_{args.vision_backbone}_{cam_tag}_{llm_tag}_n{len(manifest)}.pt"
 
     import torch
 
+    expected_ep_ids = {int(r["episode_id"]) for r in manifest}
+    cache_valid = False
     if cache_path.exists():
         print(f"[Gate1] Loading cached latents from {cache_path}...", flush=True)
         cache = torch.load(cache_path, weights_only=False)
-        vision_latents = cache["vision_latents"]
-        pixel_diffs = cache["pixel_diffs"]
-        code_embs = cache["code_embs"]
-        d_vis = int(cache["d_vis"])
-        d_llm = int(cache["d_llm"])
-    else:
+        if set(cache.get("vision_latents", {}).keys()) == expected_ep_ids:
+            vision_latents = cache["vision_latents"]
+            pixel_diffs = cache["pixel_diffs"]
+            code_embs = cache["code_embs"]
+            d_vis = int(cache["d_vis"])
+            d_llm = int(cache["d_llm"])
+            cache_valid = True
+        else:
+            print("[Gate1] Cache episode IDs mismatch manifest — recomputing latents cleanly.", flush=True)
+
+    if not cache_valid:
         vision_latents, pixel_diffs, d_vis = extract_multiview_vision_latents(
             dataset_dir=args.dataset_dir,
             manifest=manifest,

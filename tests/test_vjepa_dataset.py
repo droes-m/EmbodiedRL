@@ -95,17 +95,22 @@ def test_collect_vjepa_dataset_zero_leakage_and_paired_appearance_ctrl(tmp_path)
     assert summary["dropped_episodes"] == 0
     manifest = [json.loads(line) for line in (tmp_path / "ds" / "manifest.jsonl").read_text().splitlines()]
 
-    # Must pass strict zero-leakage split verification!
+    # Must pass strict zero-leakage split verification AND contain BOTH families in val_unseen_code!
     train_recs, val_recs, app_recs = g1.verify_zero_leakage_splits(manifest)
-    assert len(train_recs) >= 4 and len(val_recs) >= 2
+    assert len(train_recs) >= 4 and len(val_recs) >= 4
     assert len(app_recs) == len(val_recs)
+    assert {r["family"] for r in val_recs} == {"arm3d_peg_in_hole", "arm3d_reach"}
+    # Held-out bug kinds must NEVER appear in train
+    train_bug_kinds = {r.get("bug_kind") for r in train_recs}
+    assert "wrong_z_axis" not in train_bug_kinds and "hover_stall" not in train_bug_kinds
 
-    # Every appearance_ctrl episode must be 1-to-1 paired with a held-out val episode with identical physics
+    # Every appearance_ctrl episode must be 1-to-1 paired with a held-out val episode with identical physics AND camera pose
     val_by_id = {int(r["episode_id"]): r for r in val_recs}
     for app in app_recs:
         src = val_by_id[int(app["source_episode_id"])]
         assert app["state_hash"] == src["state_hash"]
         assert app["code_sha256"] == src["code_sha256"]
+        assert app["camera_jitter_seed"] == src["camera_jitter_seed"]
         d_src = np.load(tmp_path / "ds" / src["npz_file"])
         d_app = np.load(tmp_path / "ds" / app["npz_file"])
         assert float(np.mean(np.abs(d_src["frames_side_cam"].astype(float) - d_app["frames_side_cam"].astype(float)))) > 2.0
