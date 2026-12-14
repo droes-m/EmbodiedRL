@@ -174,10 +174,16 @@ def build_b1_training_examples(
                 single_class_cases += 1
                 pool = pos_idx if pos_idx.size > 0 else neg_idx
                 lbl = 1.0 if pos_idx.size > 0 else 0.0
-                for _ in range(2):
-                    idx_i = int(rng_act.choice(pool))
-                    picked.append((idx_i, lbl, "fallback_single_class"))
-                neg_bucket_counts["fallback_single_class"] += 2
+                chosen_idxs = (
+                    rng_act.choice(pool, size=2, replace=False).tolist()
+                    if pool.size >= 2
+                    else [int(pool[0]), int(pool[0])]
+                )
+                bkt_name = "fallback_single_class_pos" if lbl > 0.5 else "fallback_single_class"
+                for idx_i in chosen_idxs:
+                    picked.append((int(idx_i), lbl, bkt_name))
+                if lbl <= 0.5:
+                    neg_bucket_counts["fallback_single_class"] += len(chosen_idxs)
 
             for idx_i, lbl, bkt in picked:
                 off_mm = int(offsets_arr[idx_i])
@@ -229,7 +235,7 @@ def build_b1_training_examples(
             n_pos = n_fam // 2
             n_neg = n_fam - n_pos
             pos_recs, neg_recs = obs_pools[fam]
-            q_obs = format_observation_question(cfg, fam, semantic_transfer=False)
+            q_obs = format_observation_question(cfg, fam, prompt_mode=prompt_mode)
             for _ in range(n_pos):
                 r = pos_recs[int(rng_obs.integers(0, len(pos_recs)))]
                 obs_examples.append(
@@ -296,12 +302,20 @@ def _git_head_sha() -> str:
 
 
 def _sync_dir_to_drive(src_dir: Path, drive_dest: Path | None) -> None:
-    if drive_dest is None:
+    """Non-destructive sync to Google Drive FUSE: atomically replaces files without wiping prior checkpoints first."""
+    if drive_dest is None or not src_dir.exists():
         return
-    drive_dest.parent.mkdir(parents=True, exist_ok=True)
-    if drive_dest.exists():
-        shutil.rmtree(drive_dest)
-    shutil.copytree(src_dir, drive_dest)
+    drive_dest.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.rglob("*"):
+        rel = item.relative_to(src_dir)
+        dst = drive_dest / rel
+        if item.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.sync_tmp"
+        shutil.copy2(item, tmp)
+        tmp.replace(dst)
 
 
 def _save_trainer_checkpoint(
@@ -356,12 +370,15 @@ def _check_vram_guard(device: str, min_free_gib: float = 2.0) -> tuple[float, fl
         return 0.0, 0.0
     alloc_gb = float(torch.cuda.max_memory_allocated()) / (1024**3)
     res_gb = float(torch.cuda.max_memory_reserved()) / (1024**3)
-    total_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024**3)
-    free_gb = total_gb - res_gb
-    if free_gb < min_free_gib:
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    # Account for live driver free memory plus PyTorch's reusable cached headroom
+    reusable_bytes = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
+    eff_free_gb = float(free_bytes + reusable_bytes) / (1024**3)
+    total_gb = float(total_bytes) / (1024**3)
+    if min_free_gib > 0.0 and eff_free_gb < min_free_gib:
         raise RuntimeError(
-            f"VRAM headroom guard triggered: reserved={res_gb:.2f} GiB / total={total_gb:.2f} GiB "
-            f"(free={free_gb:.2f} GiB < {min_free_gib:.2f} GiB)"
+            f"VRAM headroom guard triggered: allocated={alloc_gb:.2f} GiB / total={total_gb:.2f} GiB "
+            f"(effective_free={eff_free_gb:.2f} GiB < {min_free_gib:.2f} GiB)"
         )
     return round(alloc_gb, 3), round(res_gb, 3)
 
@@ -484,6 +501,7 @@ def train_b1_variant(
     )
 
     start_epoch = 0
+    resume_b_start = 0
     global_update = 0
     best_val_success = -1.0
     best_epoch = -1
@@ -491,14 +509,27 @@ def train_b1_variant(
         restored = _load_trainer_checkpoint(wrapper, opt, sched, ckpt_latest)
         if restored is not None:
             start_epoch = int(restored.get("next_epoch", 0))
+            resume_b_start = int(restored.get("next_batch_start", 0))
             global_update = int(restored.get("global_update", 0))
             best_val_success = float(restored.get("best_val_success", -1.0))
             best_epoch = int(restored.get("best_epoch", -1))
             print(
                 f"[GateB1/train:{variant}] Resumed from {ckpt_latest} "
-                f"(epoch={start_epoch}, update={global_update}, best_val={best_val_success:.4f})",
+                f"(epoch={start_epoch}, b_start={resume_b_start}, update={global_update}, best_val={best_val_success:.4f})",
                 flush=True,
             )
+
+    # Guard: if already completed all epochs/updates, preserve existing cost.json instead of overwriting with wall_s=0!
+    cost_path = rdir / "cost.json"
+    already_done = (start_epoch >= eff_epochs) or (max_updates is not None and global_update >= max_updates)
+    if already_done and cost_path.exists():
+        print(f"[GateB1/train:{variant}] Run already complete at {rdir}; preserving existing cost.json.", flush=True)
+        existing_cost = json.loads(cost_path.read_text(encoding="utf-8"))
+        del wrapper, opt, sched
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return existing_cost
 
     run_meta = {
         "variant": variant,
@@ -565,8 +596,13 @@ def train_b1_variant(
         cuda_sync(wrapper.device)
         t_ep0 = time.perf_counter()
 
-        for b_start in range(0, len(examples), eff_bs):
+        stopped_mid_epoch = False
+        b_init = resume_b_start if ep == start_epoch else 0
+        resume_b_start = 0
+
+        for b_start in range(b_init, len(examples), eff_bs):
             if max_updates is not None and global_update >= max_updates:
+                stopped_mid_epoch = True
                 break
             chunk = examples[b_start : b_start + eff_bs]
             opt.zero_grad(set_to_none=True)
@@ -602,11 +638,14 @@ def train_b1_variant(
                 raise RuntimeError(f"Invalid projector grad norm {last_proj_gn} at update {global_update + 1}!")
 
             lora_grads = [p.grad for p in wrapper.llm.parameters() if p.requires_grad and p.grad is not None]
-            last_lora_gn = (
-                float(torch.sqrt(sum((g.float() * g.float()).sum() for g in lora_grads)).item())
-                if lora_grads
-                else 0.0
-            )
+            if variant == "b1.2":
+                if not lora_grads:
+                    raise RuntimeError(f"Missing LoRA gradients for b1.2 at update {global_update + 1}!")
+                last_lora_gn = float(torch.sqrt(sum((g.float() * g.float()).sum() for g in lora_grads)).item())
+                if not math.isfinite(last_lora_gn) or last_lora_gn <= 0.0:
+                    raise RuntimeError(f"Invalid LoRA grad norm {last_lora_gn} at update {global_update + 1}!")
+            else:
+                last_lora_gn = 0.0
 
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=grad_clip)
             opt.step()
@@ -635,6 +674,43 @@ def train_b1_variant(
                 }
                 with metrics_path.open("a", encoding="utf-8") as mf:
                     mf.write(json.dumps(row) + "\n")
+
+            # Periodic mid-epoch checkpointing (every 250 updates) so timeouts never lose hours of work
+            next_b = b_start + eff_bs
+            if global_update % 250 == 0 and next_b < len(examples):
+                _save_trainer_checkpoint(
+                    wrapper,
+                    opt,
+                    sched,
+                    ckpt_latest,
+                    {
+                        "next_epoch": ep,
+                        "next_batch_start": next_b,
+                        "global_update": global_update,
+                        "best_val_success": best_val_success,
+                        "best_epoch": best_epoch,
+                    },
+                )
+                if drive_sync_dir is not None:
+                    _sync_dir_to_drive(rdir, drive_sync_dir / rdir.name)
+
+        if stopped_mid_epoch:
+            _save_trainer_checkpoint(
+                wrapper,
+                opt,
+                sched,
+                ckpt_latest,
+                {
+                    "next_epoch": ep,
+                    "next_batch_start": b_start,
+                    "global_update": global_update,
+                    "best_val_success": best_val_success,
+                    "best_epoch": best_epoch,
+                },
+            )
+            if drive_sync_dir is not None:
+                _sync_dir_to_drive(rdir, drive_sync_dir / rdir.name)
+            break
 
         cuda_sync(wrapper.device)
         ep_sec = time.perf_counter() - t_ep0
@@ -716,11 +792,14 @@ def train_b1_variant(
             ckpt_latest,
             {
                 "next_epoch": ep + 1,
+                "next_batch_start": 0,
                 "global_update": global_update,
                 "best_val_success": best_val_success,
                 "best_epoch": best_epoch,
             },
         )
+        if wrapper.device == "cuda":
+            torch.cuda.empty_cache()
         if drive_sync_dir is not None:
             _sync_dir_to_drive(rdir, drive_sync_dir / rdir.name)
         print(
@@ -842,8 +921,9 @@ def benchmark_b1_throughput(
     train_s = time.perf_counter() - t_start
     ex_per_s = timed_examples / max(train_s, 1e-6)
 
-    # Timed evaluation on `n_eval_histories` (= n_eval_histories // 2 pairs) + KV-cache action parity check
-    eval_pairs = max(2, n_eval_histories // 2)
+    # Timed pure cached evaluation (unpolluted by uncached KV-parity pass!), clamped to available pairs
+    avail_val_pairs = len({str(r["root_id"]) for r in va_labels if r.get("pair_kind") == "lateral"})
+    eval_pairs = max(1, min(avail_val_pairs, max(2, n_eval_histories // 2)))
     cuda_sync(wrapper.device)
     t_e0 = time.perf_counter()
     eval_rep = evaluate_b1_model_split(
@@ -853,16 +933,28 @@ def benchmark_b1_throughput(
         va_labels,
         split_name=va_split_eff,
         max_pairs=eval_pairs,
-        run_kv_parity_check=True,
-        n_kv_parity_histories=min(16, eval_pairs * 2),
+        run_kv_parity_check=False,
     )
     cuda_sync(wrapper.device)
     eval_s = time.perf_counter() - t_e0
     n_eval_actual = int(eval_rep["n_histories_evaluated"])
     hist_per_s = n_eval_actual / max(eval_s, 1e-6)
+
+    # Separate untimed KV-cache action & task-success parity audit (Astra Section 5)
+    parity_pairs = max(1, min(eval_pairs, 8))
+    parity_rep = evaluate_b1_model_split(
+        wrapper,
+        cfg,
+        va_feats,
+        va_labels,
+        split_name=va_split_eff,
+        max_pairs=parity_pairs,
+        run_kv_parity_check=True,
+        n_kv_parity_histories=min(16, parity_pairs * 2),
+    )
     alloc_gb, res_gb = _check_vram_guard(wrapper.device, min_free_gib=0.0)
 
-    # Project realistic Wall-Clock hours for 2000-history 3-epoch training + 400-history val
+    # Project realistic Wall-Clock minutes for 2000-history 3-epoch training + 400-history val
     projected_2000_train_min = (48000.0 / max(ex_per_s, 1e-3)) / 60.0
     projected_400_val_min = (400.0 / max(hist_per_s, 1e-3)) / 60.0
 
@@ -880,11 +972,16 @@ def benchmark_b1_throughput(
         "eval_histories_per_sec": round(hist_per_s, 3),
         "peak_vram_allocated_gb": alloc_gb,
         "peak_vram_reserved_gb": res_gb,
-        "kv_cache_action_parity": eval_rep.get("kv_cache_action_parity"),
+        "kv_cache_action_parity": parity_rep.get("kv_cache_action_parity"),
         "projected_2000hist_3ep_train_min": round(projected_2000_train_min, 2),
         "projected_400hist_val_min": round(projected_400_val_min, 2),
     }
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    del wrapper, opt
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return report

@@ -107,11 +107,23 @@ def format_action_question(
     raise ValueError(f"Unsupported prompt_mode '{mode}'")
 
 
-def format_observation_question(cfg: dict[str, Any], obs_kind: str, *, semantic_transfer: bool = False) -> str:
-    key = "semantic_transfer_observation" if semantic_transfer else "observation"
+def format_observation_question(
+    cfg: dict[str, Any],
+    obs_kind: str,
+    *,
+    semantic_transfer: bool = False,
+    prompt_mode: str | None = None,
+) -> str:
+    mode = prompt_mode if prompt_mode is not None else ("semantic_transfer" if semantic_transfer else "train")
+    if mode == "semantic_transfer":
+        key = "semantic_transfer_observation"
+    elif mode == "arbitrary_code":
+        key = "arbitrary_observation_codes"
+    else:
+        key = "observation"
     obs_map = cfg["prompts"][key]
     if obs_kind not in obs_map:
-        raise ValueError(f"Unknown obs_kind '{obs_kind}'; expected one of {list(obs_map.keys())}")
+        raise ValueError(f"Unknown obs_kind '{obs_kind}' in '{key}'; expected one of {list(obs_map.keys())}")
     return str(obs_map[obs_kind])
 
 
@@ -681,7 +693,7 @@ class GateB1QwenModel:
             slices.append(("action", gname, start, len(questions)))
         for okind in o_kinds:
             start = len(questions)
-            questions.append(format_observation_question(cfg, okind, semantic_transfer=sem_obs))
+            questions.append(format_observation_question(cfg, okind, prompt_mode=prompt_mode))
             slices.append(("obs", okind, start, len(questions)))
 
         scores_np = (
@@ -718,9 +730,24 @@ class GateB1QwenModel:
         import torch
 
         cdir = Path(ckpt_dir)
-        self.projector.load_state_dict(torch.load(cdir / "projector.pt", map_location=self.device, weights_only=True))
+        audit_p = cdir / "audit.json"
+        if audit_p.exists():
+            audit_meta = json.loads(audit_p.read_text(encoding="utf-8"))
+            ckpt_var = audit_meta.get("variant")
+            if ckpt_var and ckpt_var != self.variant:
+                raise ValueError(
+                    f"Checkpoint variant mismatch at {cdir}: checkpoint='{ckpt_var}' vs model='{self.variant}'"
+                )
+        proj_p = cdir / "projector.pt"
+        if not proj_p.exists():
+            raise FileNotFoundError(f"Missing projector.pt in checkpoint directory: {cdir}")
+        self.projector.load_state_dict(
+            torch.load(proj_p, map_location=self.device, weights_only=True), strict=True
+        )
         lora_dir = cdir / "lora"
-        if self.variant == "b1.2" and lora_dir.exists():
+        if self.variant == "b1.2":
+            if not lora_dir.exists():
+                raise FileNotFoundError(f"Variant 'b1.2' requires LoRA adapter directory, missing: {lora_dir}")
             from peft import set_peft_model_state_dict
             from safetensors.torch import load_file
 
@@ -732,7 +759,14 @@ class GateB1QwenModel:
                 sd = torch.load(bin_file, map_location=self.device, weights_only=True)
             else:
                 raise FileNotFoundError(f"No LoRA weights found in {lora_dir}")
-            set_peft_model_state_dict(self.llm, sd)
+            res = set_peft_model_state_dict(self.llm, sd)
+            if res is not None:
+                unexpected = getattr(res, "unexpected_keys", [])
+                missing_lora = [k for k in getattr(res, "missing_keys", []) if "lora_" in k]
+                if unexpected or missing_lora:
+                    raise RuntimeError(
+                        f"Incompatible LoRA weights in {lora_dir}: missing_lora={missing_lora[:5]}, unexpected={unexpected[:5]}"
+                    )
 
 
 def run_smoke_test(

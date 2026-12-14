@@ -347,6 +347,39 @@ def encode_split_vision_cache(
     dev = device or _select_device()
     actual_ckpt_sha = cfg_ckpt_sha
 
+    # Fast-path cache check BEFORE downloading/loading V-JEPA 2.1 when checkpoint SHA-256 is pinned!
+    expected_hids_all = {str(r["history_id"]) for r in manifest}
+    if encoder_override is None and cfg_ckpt_sha:
+        pre_key = compute_vision_cache_key(
+            cfg,
+            split_name,
+            clip_mode=clip_mode,
+            pool_grid=eff_pool_grid,
+            backbone=backbone,
+            hub_revision=eff_rev,
+            checkpoint_sha256=cfg_ckpt_sha,
+            manifest_fingerprint=manifest_fp,
+        )
+        pre_dir = ds_dir / "features" / pre_key
+        pre_idx_p = pre_dir / "index.json"
+        if pre_idx_p.exists():
+            pre_idx = json.loads(pre_idx_p.read_text(encoding="utf-8"))
+            pre_done: set[str] = set()
+            all_shards_ok = bool(pre_idx.get("shards"))
+            for sh_name, sh_meta in pre_idx.get("shards", {}).items():
+                sh_path = pre_dir / sh_name
+                if sh_path.exists() and _sha256_file(sh_path) == sh_meta.get("sha256"):
+                    pre_done.update(str(h) for h in sh_meta.get("history_ids", []))
+                else:
+                    all_shards_ok = False
+                    break
+            if all_shards_ok and pre_done == expected_hids_all:
+                print(
+                    f"[GateB1/encode] Verified complete cache hit ({len(pre_done)} clips, skipped encoder load) -> {pre_dir}",
+                    flush=True,
+                )
+                return pre_idx
+
     # Resolve cache key first using config sha (or download/verify checkpoint sha before locking key when real)
     if encoder_override is None:
         encoder, dev, actual_ckpt_sha = load_frozen_vjepa21_encoder(

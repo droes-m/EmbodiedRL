@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Google Colab Pro L4 runner for Gate B1 Week 3 (`encode_benchmark` & `train` phases).
+# Google Colab Pro L4 runner for Gate B1 Week 3 (`encode_benchmark`, `train`, `eval_semantic`).
 #
-# Safety & reproducibility guarantees:
-#   - Exact `google-colab-cli 0.8.1` syntax, clean archive including `RESEARCH.md`, zero credentials in `--env`.
-#   - Hard wall-clock runtime cap (`--max-runtime`), report rescue on failure, and loud stop verification (exit 99).
-#   - Automatically records real CU spend (`cu_before -> cu_after`) into `runs/b1/cu_ledger.jsonl` for the dashboard!
+# Safety & reproducibility guarantees (verified against google-colab-cli 0.8.1):
+#   - Uses `colab drivemount -s <session> /content/drive` BEFORE `colab exec` when `--drive-cache` is set.
+#   - Clean repo tarball including `RESEARCH.md`, zero credentials in `--env`.
+#   - Hard wall-clock runtime cap (`--max-runtime`), live streamed subprocess output, report rescue, loud stop check (exit 99).
+#   - Validates numeric CU balance before appending spend into `runs/b1/cu_ledger.jsonl`.
 #
 # Usage:
 #   # Phase 3B (Encode persistent cache + CUDA-synced 20-update & 50-history throughput benchmark):
@@ -23,12 +24,15 @@ CLIP_MODE="full"
 N_PAIRS="250"
 SEED="101"
 MAX_EPOCHS="3"
-ENCODE_MODES="full repeat_last repeat_first"
+RUN_TESTS="1"
+TRAIN_ENCODE_MODES="full repeat_last repeat_first"
+VAL_ENCODE_MODES="full repeat_last repeat_first shuffle_frames reverse_frames"
 DRIVE_CACHE=""
 MAX_RUNTIME_S="3600"
 COLAB_BIN="${COLAB_BIN:-colab}"
 OUT_DIR="runs/b1/week3"
 CU_PHASE="week3"
+CU_LEDGER_FILE="${CU_LEDGER_FILE:-runs/b1/cu_ledger.jsonl}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,7 +44,9 @@ while [[ $# -gt 0 ]]; do
     --n-pairs) N_PAIRS="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --max-epochs) MAX_EPOCHS="$2"; shift 2 ;;
-    --encode-modes) ENCODE_MODES="$2"; shift 2 ;;
+    --skip-tests) RUN_TESTS="0"; shift ;;
+    --train-encode-modes) TRAIN_ENCODE_MODES="$2"; shift 2 ;;
+    --val-encode-modes) VAL_ENCODE_MODES="$2"; shift 2 ;;
     --drive-cache) DRIVE_CACHE="$2"; shift 2 ;;
     --max-runtime) MAX_RUNTIME_S="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -49,6 +55,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
+
+case "$PHASE" in
+  encode_benchmark|train|eval_semantic) ;;
+  *) echo "Invalid --phase '$PHASE' (expected: encode_benchmark, train, eval_semantic)" >&2; exit 1 ;;
+esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -69,7 +80,11 @@ SESSION_ACTIVE="0"
 REPORTS_DOWNLOADED="0"
 
 _read_cu_balance() {
-  "$COLAB_BIN" usage 2>/dev/null | awk '/Current balance:/ {print $3}' | head -n 1 || true
+  local val
+  val="$("$COLAB_BIN" usage 2>/dev/null | awk '/Current balance:/ {print $3}' | head -n 1 || true)"
+  if [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "$val"
+  fi
 }
 
 CU_BEFORE="$(_read_cu_balance)"
@@ -119,13 +134,14 @@ cleanup() {
     local t_end
     t_end="$(date +%s)"
     local elapsed=$((t_end - T_START_EPOCH))
-    if [[ -n "$CU_BEFORE" && -n "$cu_after" ]]; then
+    if [[ "$CU_BEFORE" =~ ^[0-9]+(\.[0-9]+)?$ && "$cu_after" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
       local cu_spent
       cu_spent="$(awk -v b="$CU_BEFORE" -v a="$cu_after" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.3f", d }')"
+      mkdir -p "$(dirname "$CU_LEDGER_FILE")"
       printf '{"timestamp":%s,"phase":"%s","job":"%s","variant":"%s","gpu":"%s","elapsed_s":%s,"cu_before":%s,"cu_after":%s,"cu_spent":%s}\n' \
         "$t_end" "$CU_PHASE" "$PHASE" "$VARIANT" "$GPU" "$elapsed" "$CU_BEFORE" "$cu_after" "$cu_spent" \
-        >> "runs/b1/cu_ledger.jsonl"
-      echo "[CU Guard] Logged spend: ${cu_spent} CU (${CU_BEFORE} -> ${cu_after}) into runs/b1/cu_ledger.jsonl"
+        >> "$CU_LEDGER_FILE"
+      echo "[CU Guard] Logged spend: ${cu_spent} CU (${CU_BEFORE} -> ${cu_after}) into $CU_LEDGER_FILE"
     fi
     "$COLAB_BIN" usage || true
   fi
@@ -164,6 +180,11 @@ if [[ "$PROV_OK" != "1" ]]; then
 fi
 sleep 5
 
+if [[ -n "$DRIVE_CACHE" ]]; then
+  echo "=== Mounting Google Drive on Colab VM (/content/drive) ==="
+  "$COLAB_BIN" drivemount -s "$SESSION" /content/drive
+fi
+
 echo "=== Uploading repo archive ($(du -h "$TARBALL" | awk '{print $1}')) ==="
 "$COLAB_BIN" upload -s "$SESSION" "$TARBALL" /content/embodied_rl_src.tar.gz
 
@@ -174,12 +195,15 @@ ENV_ARGS=(
   --env "B1_N_PAIRS=$N_PAIRS"
   --env "B1_SEED=$SEED"
   --env "B1_MAX_EPOCHS=$MAX_EPOCHS"
-  --env "B1_ENCODE_MODES=$ENCODE_MODES"
+  --env "B1_RUN_TESTS=$RUN_TESTS"
+  --env "B1_TRAIN_ENCODE_MODES=$TRAIN_ENCODE_MODES"
+  --env "B1_VAL_ENCODE_MODES=$VAL_ENCODE_MODES"
   --env "B1_DRIVE_CACHE_DIR=$DRIVE_CACHE"
   --env "B1_RUN_NAME=$RUN_NAME"
   --env "B1_MAX_RUNTIME_S=$MAX_RUNTIME_S"
 )
 
+# `colab exec --timeout` is an idle timeout; live Popen streaming keeps iopub active continuously
 EXEC_TIMEOUT=$((MAX_RUNTIME_S + 120))
 echo "=== Executing Gate B1 Week 3 job on $GPU (timeout=${EXEC_TIMEOUT}s, log: $LOG_FILE) ==="
 

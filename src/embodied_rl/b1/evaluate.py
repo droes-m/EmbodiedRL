@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -230,9 +231,16 @@ def compute_paired_bootstrap(
     *,
     n_resamples: int = 10000,
     seed: int = 42,
+    require_exact_roots: bool = True,
 ) -> dict[str, Any]:
-    """10,000x paired bootstrap over shared `root_id`s computing `(A - B)` in percentage points and 95% CI."""
-    roots = sorted(set(per_root_a.keys()) & set(per_root_b.keys()))
+    """10,000x paired bootstrap over `root_id`s computing `(A - B)` in percentage points and 95% CI."""
+    keys_a = set(per_root_a.keys())
+    keys_b = set(per_root_b.keys())
+    if require_exact_roots and keys_a != keys_b:
+        raise ValueError(
+            f"Paired bootstrap root_id mismatch: only_in_a={len(keys_a - keys_b)}, only_in_b={len(keys_b - keys_a)}"
+        )
+    roots = sorted(keys_a & keys_b)
     if not roots:
         raise ValueError("No overlapping root_ids between model A and baseline B for paired bootstrap!")
     a_arr = np.asarray([float(per_root_a[r]) for r in roots], dtype=np.float64)
@@ -417,9 +425,9 @@ def evaluate_b1_model_split(
                 obs_y_true["rotation"].append(bool(obs_lbl["rotating_cw"]))
                 obs_y_pred["rotation"].append(suite["obs_scores"]["rotation"] > 0.0)
 
-            # Action choices per goal
+            # Action choices per goal (round to 6 decimals BEFORE tie-break so predictions.jsonl & recomputed metrics agree 100%!)
             for g_idx, g_name in enumerate(goal_names):
-                sc_49 = suite["action_scores"][g_name]
+                sc_49 = np.round(suite["action_scores"][g_name].astype(np.float64), 6)
                 succ_vec = np.asarray(rec["action_success"][g_idx], dtype=bool)
                 chosen_i = choose_action_index_deterministic(sc_49, offsets)
                 pred_records.append(
@@ -437,7 +445,7 @@ def evaluate_b1_model_split(
                         "chosen_offset_mm": int(offsets[chosen_i]),
                         "chosen_success": bool(succ_vec[chosen_i]),
                         "oracle_success": bool(succ_vec.any()),
-                        "scores_49": [round(float(x), 4) for x in sc_49.tolist()],
+                        "scores_49": sc_49.tolist(),
                     }
                 )
 
@@ -636,9 +644,22 @@ def evaluate_train_to_eval_baselines(
         mu = Xtr.mean(axis=0)
         sd = np.maximum(Xtr.std(axis=0), 1e-6)
         Xtr_n = np.hstack([(Xtr - mu) / sd, np.ones((Xtr.shape[0], 1))])
-        reg = 1.0 * np.eye(Xtr_n.shape[1])
-        reg[-1, -1] = 0.0
-        w = np.linalg.solve(Xtr_n.T @ Xtr_n + reg, Xtr_n.T @ ytr)
+        # Inner-split Ridge alpha selection strictly inside train_split (matches audit baseline!)
+        n_tr_rows = Xtr_n.shape[0]
+        in_val = max(4, n_tr_rows // 5)
+        X_in_tr, y_in_tr = Xtr_n[:-in_val], ytr[:-in_val]
+        X_in_va, y_in_va = Xtr_n[-in_val:], ytr[-in_val:]
+        eye = np.eye(Xtr_n.shape[1])
+        eye[-1, -1] = 0.0
+        best_alpha = 1.0
+        best_mse = float("inf")
+        for alpha in (0.1, 1.0, 5.0, 20.0):
+            w_in = np.linalg.solve(X_in_tr.T @ X_in_tr + alpha * eye, X_in_tr.T @ y_in_tr)
+            mse = float(np.mean((X_in_va @ w_in - y_in_va) ** 2))
+            if mse < best_mse:
+                best_mse = mse
+                best_alpha = alpha
+        w = np.linalg.solve(Xtr_n.T @ Xtr_n + best_alpha * eye, Xtr_n.T @ ytr)
 
         for r in ev_lat:
             st_pair = ev_series.get(str(r["history_id"]))
@@ -663,84 +684,131 @@ def evaluate_train_to_eval_baselines(
                 )
     enh_rgb_summary = summarize_predictions_records(rgb_preds, ev_lat) if rgb_preds else None
 
-    # 3) Control #3: Optional V-JEPA 2.1 MLP Probe trained on exact same hard-negative examples (when PyTorch + cache exist)
-    vjepa_mlp_summary = None
-    if include_vjepa_mlp:
+    # Helper: balanced two-tower candidate-scoring MLP (visual bottleneck + dedicated action/goal embedding)
+    def _fit_and_eval_candidate_mlp(
+        tr_vec_map: dict[str, np.ndarray],
+        ev_vec_map: dict[str, np.ndarray],
+        *,
+        vis_hidden: int = 128,
+        epochs_mlp: int = 30,
+    ) -> dict[str, Any] | None:
         try:
             import torch
             import torch.nn as nn
             import torch.nn.functional as F
-
-            tr_cdir = resolve_vision_cache_dir(cfg, train_split, out_dir=out_dir, clip_mode="full")
-            ev_cdir = resolve_vision_cache_dir(cfg, eval_split, out_dir=out_dir, clip_mode="full")
-            if (tr_cdir / "index.json").exists() and (ev_cdir / "index.json").exists():
-                tr_f4, _ = load_vision_cache(tr_cdir, verify_checksums=True)
-                ev_f4, _ = load_vision_cache(ev_cdir, verify_checksums=True)
-                tr_vec = {h: summarize_vjepa_clip_feature(a) for h, a in tr_f4.items()}
-                ev_vec = {h: summarize_vjepa_clip_feature(a) for h, a in ev_f4.items()}
-
-                examples, _ = build_b1_training_examples(
-                    tr_labels_all, cfg, seed=seed, epoch=0, n_pairs=n_pairs, valid_history_ids=set(tr_vec.keys())
-                )
-                act_ex = [ex for ex in examples if ex.kind == "action"]
-                if act_ex:
-                    torch.manual_seed(seed)
-                    dev = "cuda" if torch.cuda.is_available() else "cpu"
-                    X_h = np.stack([tr_vec[ex.history_id] for ex in act_ex], axis=0).astype(np.float32)
-                    mu_v = X_h.mean(axis=0, keepdims=True)
-                    sd_v = np.maximum(X_h.std(axis=0, keepdims=True), 1e-6)
-                    X_h_n = (X_h - mu_v) / sd_v
-                    off_n = np.asarray([float(ex.offset_mm or 0) / 144.0 for ex in act_ex], dtype=np.float32)[:, None]
-                    g_oh = np.zeros((len(act_ex), n_goals), dtype=np.float32)
-                    for i, ex in enumerate(act_ex):
-                        g_oh[i, int(ex.goal_idx or 0)] = 1.0
-                    X_tr_t = torch.from_numpy(np.concatenate([X_h_n, off_n, g_oh], axis=1)).to(dev)
-                    y_tr_t = torch.tensor([ex.label for ex in act_ex], dtype=torch.float32, device=dev)
-
-                    d_in = int(X_tr_t.shape[1])
-                    mlp = nn.Sequential(
-                        nn.LayerNorm(d_in),
-                        nn.Linear(d_in, 256),
-                        nn.GELU(),
-                        nn.Dropout(0.1),
-                        nn.Linear(256, 1),
-                    ).to(dev)
-                    opt = torch.optim.AdamW(mlp.parameters(), lr=1e-3, weight_decay=1e-2)
-                    mlp.train()
-                    for _ in range(80):
-                        logits = mlp(X_tr_t).squeeze(-1)
-                        loss = F.binary_cross_entropy_with_logits(logits, y_tr_t)
-                        opt.zero_grad(set_to_none=True)
-                        loss.backward()
-                        opt.step()
-
-                    mlp.eval()
-                    mlp_preds: list[dict[str, Any]] = []
-                    off_grid = (offsets_arr / 144.0).astype(np.float32)[:, None]
-                    with torch.inference_mode():
-                        for r in ev_lat:
-                            hid = str(r["history_id"])
-                            if hid not in ev_vec:
-                                continue
-                            hv = ((ev_vec[hid][None, :] - mu_v) / sd_v).astype(np.float32)
-                            hv_rep = np.repeat(hv, len(offsets_arr), axis=0)
-                            for g_idx in range(n_goals):
-                                g_mat = np.zeros((len(offsets_arr), n_goals), dtype=np.float32)
-                                g_mat[:, g_idx] = 1.0
-                                x_in = torch.from_numpy(np.concatenate([hv_rep, off_grid, g_mat], axis=1)).to(dev)
-                                sc = mlp(x_in).squeeze(-1).cpu().numpy()
-                                mlp_preds.append(
-                                    {
-                                        "root_id": r["root_id"],
-                                        "history_id": hid,
-                                        "goal_idx": g_idx,
-                                        "goal_name": goal_names[g_idx],
-                                        "scores_49": sc.tolist(),
-                                    }
-                                )
-                    vjepa_mlp_summary = summarize_predictions_records(mlp_preds, ev_lat)
         except ImportError:
-            vjepa_mlp_summary = None
+            return None
+
+        # Collect exact same multi-epoch hard-negative action examples that Qwen sees!
+        n_ex_epochs = int(cfg.get("training", {}).get("max_epochs", 3))
+        act_ex = []
+        for ep_i in range(n_ex_epochs):
+            ex_ep, _ = build_b1_training_examples(
+                tr_labels_all, cfg, seed=seed, epoch=ep_i, n_pairs=n_pairs, valid_history_ids=set(tr_vec_map.keys())
+            )
+            act_ex.extend(ex for ex in ex_ep if ex.kind == "action")
+        if not act_ex:
+            return None
+
+        torch.manual_seed(seed)
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        X_h = np.stack([tr_vec_map[ex.history_id] for ex in act_ex], axis=0).astype(np.float32)
+        mu_v = X_h.mean(axis=0, keepdims=True)
+        sd_v = np.maximum(X_h.std(axis=0, keepdims=True), 1e-6)
+        X_h_n = (X_h - mu_v) / sd_v
+        off_n = np.asarray([float(ex.offset_mm or 0) / 144.0 for ex in act_ex], dtype=np.float32)[:, None]
+        g_oh = np.zeros((len(act_ex), n_goals), dtype=np.float32)
+        for i, ex in enumerate(act_ex):
+            g_oh[i, int(ex.goal_idx or 0)] = 1.0
+        X_act = np.concatenate([off_n, g_oh], axis=1)
+
+        d_vis_in = int(X_h_n.shape[1])
+        d_act_in = int(X_act.shape[1])
+
+        class _TwoTowerScorer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.vis_net = nn.Sequential(nn.LayerNorm(d_vis_in), nn.Linear(d_vis_in, vis_hidden), nn.GELU())
+                self.act_net = nn.Sequential(nn.Linear(d_act_in, 32), nn.GELU(), nn.Linear(32, 32), nn.GELU())
+                self.head = nn.Sequential(
+                    nn.Linear(vis_hidden + 32, 128),
+                    nn.GELU(),
+                    nn.Dropout(0.1),
+                    nn.Linear(128, 1),
+                )
+
+            def forward(self, xv: torch.Tensor, xa: torch.Tensor) -> torch.Tensor:
+                return self.head(torch.cat([self.vis_net(xv), self.act_net(xa)], dim=-1)).squeeze(-1)
+
+        model = _TwoTowerScorer().to(dev)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+        Xh_t = torch.from_numpy(X_h_n).to(dev)
+        Xa_t = torch.from_numpy(X_act).to(dev)
+        y_t = torch.tensor([ex.label for ex in act_ex], dtype=torch.float32, device=dev)
+
+        bs = min(256, len(act_ex))
+        rng_m = np.random.default_rng(seed)
+        model.train()
+        for _ in range(epochs_mlp):
+            perm = torch.from_numpy(rng_m.permutation(len(act_ex))).to(dev)
+            for s in range(0, len(act_ex), bs):
+                idx = perm[s : s + bs]
+                logits = model(Xh_t[idx], Xa_t[idx])
+                loss = F.binary_cross_entropy_with_logits(logits, y_t[idx])
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+
+        model.eval()
+        mlp_preds: list[dict[str, Any]] = []
+        off_grid = (offsets_arr / 144.0).astype(np.float32)[:, None]
+        with torch.inference_mode():
+            for r in ev_lat:
+                hid = str(r["history_id"])
+                if hid not in ev_vec_map:
+                    continue
+                hv = ((ev_vec_map[hid][None, :] - mu_v) / sd_v).astype(np.float32)
+                hv_t = torch.from_numpy(np.repeat(hv, len(offsets_arr), axis=0)).to(dev)
+                for g_idx in range(n_goals):
+                    g_mat = np.zeros((len(offsets_arr), n_goals), dtype=np.float32)
+                    g_mat[:, g_idx] = 1.0
+                    xa_t = torch.from_numpy(np.concatenate([off_grid, g_mat], axis=1)).to(dev)
+                    sc = model(hv_t, xa_t).cpu().numpy()
+                    mlp_preds.append(
+                        {
+                            "root_id": r["root_id"],
+                            "history_id": hid,
+                            "goal_idx": g_idx,
+                            "goal_name": goal_names[g_idx],
+                            "scores_49": sc.tolist(),
+                        }
+                    )
+        return summarize_predictions_records(mlp_preds, ev_lat)
+
+    # 3) Control #2b: RGB Candidate-Scorer MLP trained on exact same hard-negative examples as Qwen
+    rgb_mlp_summary = None
+    if tr_series and ev_series:
+        tr_rgb_vec = {h: _enhanced_rgb_features_from_series(s, t, mirror_y=False).astype(np.float32) for h, (s, t) in tr_series.items()}
+        ev_rgb_vec = {h: _enhanced_rgb_features_from_series(s, t, mirror_y=False).astype(np.float32) for h, (s, t) in ev_series.items()}
+        rgb_mlp_summary = _fit_and_eval_candidate_mlp(tr_rgb_vec, ev_rgb_vec, vis_hidden=64, epochs_mlp=30)
+
+    # 4) Control #3: V-JEPA 2.1 MLP Probe (two-tower bottleneck, trained across all epochs, strict expected_history_ids)
+    vjepa_mlp_summary = None
+    if include_vjepa_mlp:
+        tr_cdir = resolve_vision_cache_dir(cfg, train_split, out_dir=out_dir, clip_mode="full")
+        ev_cdir = resolve_vision_cache_dir(cfg, eval_split, out_dir=out_dir, clip_mode="full")
+        if (tr_cdir / "index.json").exists() and (ev_cdir / "index.json").exists():
+            tr_man = load_split_manifest(ds_dir, train_split)
+            ev_man = load_split_manifest(ds_dir, eval_split)
+            tr_f4, _ = load_vision_cache(
+                tr_cdir, verify_checksums=True, expected_history_ids={str(m["history_id"]) for m in tr_man}
+            )
+            ev_f4, _ = load_vision_cache(
+                ev_cdir, verify_checksums=True, expected_history_ids={str(m["history_id"]) for m in ev_man}
+            )
+            tr_vec = {h: summarize_vjepa_clip_feature(a) for h, a in tr_f4.items()}
+            ev_vec = {h: summarize_vjepa_clip_feature(a) for h, a in ev_f4.items()}
+            vjepa_mlp_summary = _fit_and_eval_candidate_mlp(tr_vec, ev_vec, vis_hidden=128, epochs_mlp=30)
 
     return {
         "train_split": train_split,
@@ -748,6 +816,7 @@ def evaluate_train_to_eval_baselines(
         "n_train_pairs": len({r["root_id"] for r in tr_lat}),
         "no_image_fixed": fixed_summary,
         "enhanced_rgb_ridge": enh_rgb_summary,
+        "rgb_mlp_scorer": rgb_mlp_summary,
         "vjepa_mlp_probe": vjepa_mlp_summary,
     }
 
@@ -773,7 +842,7 @@ def freeze_b1_selection(
     baseline_val_per_root: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Lock winning Qwen variant (`b1.1` or `b1.2`) + strongest cheap baseline on `val` BEFORE blind testing."""
-    rroot = Path(run_root)
+    rroot = Path(run_root).resolve()
     rroot.mkdir(parents=True, exist_ok=True)
     candidates: list[dict[str, Any]] = []
     for rd in qwen_run_dirs:
@@ -783,14 +852,24 @@ def freeze_b1_selection(
         if not cost_p.exists() or not ckpt_p.exists():
             raise FileNotFoundError(f"Run directory missing cost.json or ckpt_best: {p}")
         cost = json.loads(cost_p.read_text(encoding="utf-8"))
+        c_var = str(cost["variant"])
+        c_mode = str(cost.get("clip_mode", "full"))
+        if c_var not in ("b1.1", "b1.2") or c_mode != "full":
+            raise ValueError(
+                f"freeze_b1_selection only accepts primary full-video Qwen variants ('b1.1'/'b1.2', clip_mode='full'); "
+                f"rejected control run {p} (variant='{c_var}', clip_mode='{c_mode}')"
+            )
         val_succ = float(cost.get("best_val_task_success") or 0.0)
         candidates.append(
             {
                 "run_dir": str(p),
-                "variant": str(cost["variant"]),
+                "run_relpath": os.path.relpath(p, rroot),
+                "variant": c_var,
+                "clip_mode": c_mode,
                 "seed": int(cost["seed"]),
                 "best_epoch": int(cost.get("best_epoch", -1)),
                 "val_task_success": val_succ,
+                "checkpoint_relpath": os.path.relpath(ckpt_p, rroot),
                 "checkpoint_dir": str(ckpt_p),
                 "checkpoint_hashes": _hash_checkpoint_dir(ckpt_p),
             }
@@ -838,6 +917,22 @@ def freeze_b1_selection(
     return selection
 
 
+def resolve_locked_checkpoint_dir(run_info: dict[str, Any], selection_path: Path | str) -> Path:
+    """Resolve locked checkpoint path portably (prefers `checkpoint_relpath` relative to `selection.json`)."""
+    sp_dir = Path(selection_path).resolve().parent
+    rel = run_info.get("checkpoint_relpath")
+    if rel:
+        cand = (sp_dir / rel).resolve()
+        if cand.exists():
+            return cand
+    abs_p = Path(run_info["checkpoint_dir"])
+    if abs_p.exists():
+        return abs_p
+    raise FileNotFoundError(
+        f"Locked checkpoint not found at relative '{sp_dir / rel if rel else None}' or absolute '{abs_p}'"
+    )
+
+
 def verify_freeze_lock(selection_path: Path | str, cfg: dict[str, Any]) -> dict[str, Any]:
     """Verify immutable `selection.json`: dataset hash and every checkpoint SHA-256 MUST match before blind test."""
     sp = Path(selection_path)
@@ -848,7 +943,7 @@ def verify_freeze_lock(selection_path: Path | str, cfg: dict[str, Any]) -> dict[
     if sel.get("dataset_hash") != expected_ds:
         raise ValueError(f"Freeze lock dataset_hash mismatch: lock={sel.get('dataset_hash')} vs cfg={expected_ds}")
     for run in sel.get("selected_qwen_runs", []):
-        ckpt_dir = Path(run["checkpoint_dir"])
+        ckpt_dir = resolve_locked_checkpoint_dir(run, sp)
         actual_hashes = _hash_checkpoint_dir(ckpt_dir)
         expected_hashes = run.get("checkpoint_hashes", {})
         if actual_hashes != expected_hashes:
@@ -856,6 +951,7 @@ def verify_freeze_lock(selection_path: Path | str, cfg: dict[str, Any]) -> dict[
                 f"Checkpoint SHA-256 tampered or changed after freeze for {ckpt_dir}: "
                 f"expected={expected_hashes}, actual={actual_hashes}"
             )
+        run["resolved_checkpoint_dir"] = str(ckpt_dir)
     return sel
 
 
@@ -880,8 +976,13 @@ def select_end_review_examples(
 
     for rid, vmap in sorted(by_root.items()):
         if "pos" in vmap and "neg" in vmap:
-            p0, n0 = vmap["pos"].get(0), vmap["neg"].get(0)
-            if p0 and n0 and p0.get("chosen_success") and n0.get("chosen_success"):
+            # Succeeded pair: both directions succeed on BOTH goals (or goal 0 if single-goal)
+            p_map, n_map = vmap["pos"], vmap["neg"]
+            goals_ok = [
+                bool(p_map.get(g, {}).get("chosen_success")) and bool(n_map.get(g, {}).get("chosen_success"))
+                for g in sorted(set(p_map.keys()) & set(n_map.keys()))
+            ]
+            if goals_ok and all(goals_ok):
                 succeeded_pairs.append(rid)
         for var, gmap in sorted(vmap.items()):
             for g_idx, pr in sorted(gmap.items()):
@@ -891,7 +992,12 @@ def select_end_review_examples(
                     )
             g0, g1 = gmap.get(0), gmap.get(1)
             if g0 and g1 and g0.get("oracle_success") and g1.get("oracle_success"):
-                if bool(g0.get("chosen_success")) != bool(g1.get("chosen_success")):
+                asymmetric_fail = bool(g0.get("chosen_success")) != bool(g1.get("chosen_success"))
+                repeated_same_action_fail = (
+                    int(g0.get("chosen_offset_mm", 999)) == int(g1.get("chosen_offset_mm", -999))
+                    and not (bool(g0.get("chosen_success")) and bool(g1.get("chosen_success")))
+                )
+                if asymmetric_fail or repeated_same_action_fail:
                     goal_swap_failures.append(
                         {
                             "root_id": rid,
@@ -911,6 +1017,55 @@ def select_end_review_examples(
         if goal_swap_failures
         else None,
     }
+
+
+def aggregate_multiseed_evals(seed_evals: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Aggregate per-seed evaluation summaries into exact multi-seed means so scorecard matches paired bootstrap."""
+    if not seed_evals:
+        raise ValueError("Cannot aggregate empty seed_evals")
+    tms = [se["eval"]["task_metrics"] for se in seed_evals]
+    obs_list = [se["eval"]["obs_metrics"] for se in seed_evals]
+    per_root_accum: dict[str, list[float]] = {}
+    for tm in tms:
+        for rid, v in tm["per_root_success"].items():
+            per_root_accum.setdefault(rid, []).append(float(v))
+    mean_per_root = {rid: float(np.mean(vs)) for rid, vs in sorted(per_root_accum.items())}
+    mean_overall = float(np.mean(list(mean_per_root.values()))) if mean_per_root else 0.0
+    per_seed_overall = [round(float(tm["overall_success"]), 4) for tm in tms]
+
+    def _mean_opt(key: str) -> float | None:
+        vals = [float(tm[key]) for tm in tms if tm.get(key) is not None]
+        return round(float(np.mean(vals)), 4) if vals else None
+
+    def _sum_counts(key: str) -> list[int]:
+        num = sum(int(tm[key][0]) for tm in tms if tm.get(key))
+        den = sum(int(tm[key][1]) for tm in tms if tm.get(key))
+        return [num, den]
+
+    agg_task = {
+        "n_seeds": len(seed_evals),
+        "per_seed_overall_success": per_seed_overall,
+        "overall_success": round(mean_overall, 4),
+        "overall_std": round(float(np.std(per_seed_overall)), 4),
+        "oracle_success": _mean_opt("oracle_success") or 0.0,
+        "both_directions_success": _mean_opt("both_directions_success"),
+        "both_directions_counts": _sum_counts("both_directions_counts"),
+        "both_directions_disjoint_success": _mean_opt("both_directions_disjoint_success"),
+        "both_directions_disjoint_counts": _sum_counts("both_directions_disjoint_counts"),
+        "both_goals_success": _mean_opt("both_goals_success"),
+        "both_goals_counts": _sum_counts("both_goals_counts"),
+        "adjacent_action_pair_acc": _mean_opt("adjacent_action_pair_acc"),
+        "adjacent_action_pair_counts": _sum_counts("adjacent_action_pair_counts"),
+        "auprc": _mean_opt("auprc"),
+        "prevalence": _mean_opt("prevalence"),
+        "per_root_success": mean_per_root,
+    }
+    agg_obs: dict[str, Any] = {}
+    for ok in ("direction", "speed", "rotation"):
+        vals = [float(om[ok]["balanced_accuracy"]) for om in obs_list if om.get(ok, {}).get("balanced_accuracy") is not None]
+        n_tot = sum(int(om.get(ok, {}).get("n", 0)) for om in obs_list)
+        agg_obs[ok] = {"balanced_accuracy": round(float(np.mean(vals)), 4) if vals else None, "n": n_tot}
+    return agg_task, agg_obs
 
 
 def generate_b1_scorecard_md(

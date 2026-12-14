@@ -135,6 +135,10 @@ prompts:
   arbitrary_target_codes:
     upper: "Z1"
     lower: "Z2"
+  arbitrary_observation_codes:
+    direction: "Does clip property P1 hold?"
+    speed: "Does clip property P2 hold?"
+    rotation: "Does clip property P3 hold?"
   # Text-only regression benchmark (no visual prefix; checks LLM drift for B1.2 LoRA)
   language_regression_questions:
     - "Is 4.8 centimetres equal to 48 millimetres?"

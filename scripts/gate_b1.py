@@ -344,7 +344,7 @@ def _cmd_freeze(args: argparse.Namespace) -> None:
     )
     # Pick strongest cheap baseline on val
     cheap_cands = []
-    for key in ("no_image_fixed", "enhanced_rgb_ridge", "vjepa_mlp_probe"):
+    for key in ("no_image_fixed", "enhanced_rgb_ridge", "rgb_mlp_scorer", "vjepa_mlp_probe"):
         if base_res.get(key) and base_res[key].get("overall_success") is not None:
             cheap_cands.append((float(base_res[key]["overall_success"]), key, base_res[key]["per_root_success"]))
     cheap_cands.sort(reverse=True)
@@ -365,6 +365,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> None:
     import numpy as np
     from embodied_rl.b1.dataset import get_dataset_dir
     from embodied_rl.b1.evaluate import (
+        aggregate_multiseed_evals,
         compute_paired_bootstrap,
         evaluate_b1_model_split,
         evaluate_train_to_eval_baselines,
@@ -400,20 +401,17 @@ def _cmd_evaluate(args: argparse.Namespace) -> None:
 
         seed_evals = []
         sem_evals = []
-        per_root_accum: dict[str, list[float]] = {}
         first_preds: list[dict] = []
         for run_info in sel["selected_qwen_runs"]:
             wrapper = GateB1QwenModel.from_config(
                 cfg, d_vis=int(vis_meta["d_vis"]), variant=run_info["variant"]
             )
-            wrapper.load_checkpoint(run_info["checkpoint_dir"])
+            wrapper.load_checkpoint(run_info["resolved_checkpoint_dir"])
             p_path = out_root / f"predictions_{split_name}_{run_info['variant']}_s{run_info['seed']}.jsonl"
             ev = evaluate_b1_model_split(
                 wrapper, cfg, feats, labels, split_name=split_name, prompt_mode="train", predictions_path=p_path
             )
             seed_evals.append({"seed": run_info["seed"], "eval": ev})
-            for rid, val in ev["task_metrics"]["per_root_success"].items():
-                per_root_accum.setdefault(rid, []).append(float(val))
             if not first_preds and p_path.exists():
                 first_preds = [json.loads(ln) for ln in p_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             if args.semantic_transfer:
@@ -422,18 +420,31 @@ def _cmd_evaluate(args: argparse.Namespace) -> None:
                 )
                 sem_evals.append({"seed": run_info["seed"], "eval": sev})
 
-        mean_per_root = {rid: float(np.mean(vs)) for rid, vs in per_root_accum.items()}
-        boot = compute_paired_bootstrap(mean_per_root, base_summary["per_root_success"], n_resamples=10000, seed=42)
-        q_main = seed_evals[0]["eval"]["task_metrics"]
+        q_agg, obs_agg = aggregate_multiseed_evals(seed_evals)
+        sem_agg = aggregate_multiseed_evals(sem_evals)[0] if sem_evals else None
+        boot = compute_paired_bootstrap(q_agg["per_root_success"], base_summary["per_root_success"], n_resamples=10000, seed=42)
         end_rev = select_end_review_examples(first_preds, labels, seed=101) if first_preds else None
+        eval_json = {
+            "split": split_name,
+            "selected_qwen_variant": sel["selected_qwen_variant"],
+            "strongest_cheap_baseline": base_key,
+            "qwen_multiseed": q_agg,
+            "obs_multiseed": obs_agg,
+            "semantic_transfer_multiseed": sem_agg,
+            "baseline": base_summary,
+            "paired_bootstrap": boot,
+            "per_seed": seed_evals,
+            "end_review_examples": end_rev,
+        }
+        (out_root / f"eval_{split_name}.json").write_text(json.dumps(eval_json, indent=2) + "\n", encoding="utf-8")
         md = generate_b1_scorecard_md(
             title=f"Gate B1 Blind Evaluation ({sel['selected_qwen_variant']} vs {base_key})",
             split_name=split_name,
-            qwen_summary=q_main,
+            qwen_summary=q_agg,
             baseline_summary=base_summary,
             bootstrap=boot,
-            obs_metrics=seed_evals[0]["eval"]["obs_metrics"],
-            semantic_transfer_summary=sem_evals[0]["eval"]["task_metrics"] if sem_evals else None,
+            obs_metrics=obs_agg,
+            semantic_transfer_summary=sem_agg,
             end_review_examples=end_rev,
             out_path=out_root / f"scorecard_{split_name}.md",
         )

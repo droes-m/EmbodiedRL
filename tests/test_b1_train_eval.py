@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
+import stat
+import subprocess
 
 import numpy as np
 import pytest
 
 from embodied_rl.b1.dataset import collect_split, load_b1_config
 from embodied_rl.b1.evaluate import (
+    aggregate_multiseed_evals,
     choose_action_index_deterministic,
     compute_adjacent_action_pair_accuracy,
     compute_paired_bootstrap,
@@ -102,6 +106,10 @@ def test_b1_semantic_transfer_and_arbitrary_code_prompts() -> None:
 
     q_code = format_action_question(cfg, 48, "upper", prompt_mode="arbitrary_code")
     assert cmap1[48] in q_code and "Z1" in q_code and "48" not in q_code and "upward" not in q_code
+
+    # Experiment B observation questions must ALSO be opaque codes (no English motion confound!)
+    q_obs_code = format_observation_question(cfg, "direction", prompt_mode="arbitrary_code")
+    assert "P1" in q_obs_code and "upward" not in q_obs_code and "block" not in q_obs_code
 
 
 def test_b1_hard_negative_sampling_nested_subsets_and_identical_order() -> None:
@@ -209,25 +217,146 @@ def test_b1_evaluation_adjacent_acc_bootstrap_freeze_and_mujoco_replay(tmp_path:
     )
     assert "Adjacent 6 mm Action-Pair Acc" in md and (tmp_path / "scorecard.md").exists()
 
-    # Freeze lock & tamper detection
-    run_a = tmp_path / "run_b11"
+    # Freeze lock: reject control runs (clip_mode != 'full' or variant == 'b1.1_code')
+    run_ctrl = tmp_path / "run_ctrl"
+    (run_ctrl / "ckpt_best").mkdir(parents=True)
+    (run_ctrl / "ckpt_best" / "projector.pt").write_bytes(b"ctrl_w")
+    (run_ctrl / "cost.json").write_text(
+        json.dumps({"variant": "b1.1", "clip_mode": "repeat_last", "seed": 101, "best_val_task_success": 0.50}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="control run"):
+        freeze_b1_selection(
+            tmp_path / "locked_bad",
+            cfg,
+            qwen_run_dirs=[run_ctrl],
+            strongest_cheap_baseline="enhanced_rgb_ridge",
+            baseline_val_success=0.81,
+        )
+
+    # Freeze lock + portable relative paths (survives moving entire directory tree!) + tamper detection
+    tree_a = tmp_path / "session_a"
+    run_a = tree_a / "run_b11"
     (run_a / "ckpt_best").mkdir(parents=True)
     (run_a / "ckpt_best" / "projector.pt").write_bytes(b"weights_v1")
-    (run_a / "cost.json").write_text(json.dumps({"variant": "b1.1", "seed": 101, "best_val_task_success": 0.88}), encoding="utf-8")
+    (run_a / "cost.json").write_text(
+        json.dumps({"variant": "b1.1", "clip_mode": "full", "seed": 101, "best_val_task_success": 0.88}),
+        encoding="utf-8",
+    )
     sel = freeze_b1_selection(
-        tmp_path / "locked",
+        tree_a / "locked",
         cfg,
         qwen_run_dirs=[run_a],
         strongest_cheap_baseline="enhanced_rgb_ridge",
         baseline_val_success=0.81,
     )
     assert sel["selected_qwen_variant"] == "b1.1"
-    assert verify_freeze_lock(tmp_path / "locked" / "selection.json", cfg)["selected_qwen_variant"] == "b1.1"
+    assert "checkpoint_relpath" in sel["selected_qwen_runs"][0]
+
+    # Move entire tree to a new path -> relative resolution MUST still verify cleanly!
+    tree_b = tmp_path / "session_b"
+    shutil.move(str(tree_a), str(tree_b))
+    verified = verify_freeze_lock(tree_b / "locked" / "selection.json", cfg)
+    assert verified["selected_qwen_variant"] == "b1.1"
+    assert Path(verified["selected_qwen_runs"][0]["resolved_checkpoint_dir"]).exists()
 
     # Tampering checkpoint after freeze MUST raise ValueError!
-    (run_a / "ckpt_best" / "projector.pt").write_bytes(b"tampered_weights")
+    (tree_b / "run_b11" / "ckpt_best" / "projector.pt").write_bytes(b"tampered_weights")
     with pytest.raises(ValueError, match="SHA-256 tampered"):
-        verify_freeze_lock(tmp_path / "locked" / "selection.json", cfg)
+        verify_freeze_lock(tree_b / "locked" / "selection.json", cfg)
+
+    # Multi-seed aggregation MUST match mean(per_root_success) exactly (no seed-0 contradiction!)
+    se1 = {"seed": 101, "eval": {"task_metrics": {**summ, "overall_success": 0.80, "per_root_success": {"r0": 1.0, "r1": 0.6}}, "obs_metrics": {"direction": {"balanced_accuracy": 0.90, "n": 10}, "speed": {"balanced_accuracy": 0.80, "n": 10}, "rotation": {"balanced_accuracy": 0.80, "n": 10}}}}
+    se2 = {"seed": 202, "eval": {"task_metrics": {**summ, "overall_success": 0.60, "per_root_success": {"r0": 0.6, "r1": 0.6}}, "obs_metrics": {"direction": {"balanced_accuracy": 0.80, "n": 10}, "speed": {"balanced_accuracy": 0.70, "n": 10}, "rotation": {"balanced_accuracy": 0.70, "n": 10}}}}
+    q_agg, obs_agg = aggregate_multiseed_evals([se1, se2])
+    assert q_agg["overall_success"] == pytest.approx(0.70)
+    assert obs_agg["direction"]["balanced_accuracy"] == pytest.approx(0.85)
+
+
+def test_b1_week3_colab_train_runner_mock_drivemount_and_cu_ledger(tmp_path: Path) -> None:
+    """Verify run_b1_colab_train.sh invokes `colab drivemount` before `colab exec`, validates phase, and cleans up."""
+    repo_root = Path(__file__).resolve().parents[1]
+    runner_sh = repo_root / "scripts" / "run_b1_colab_train.sh"
+    log_p = tmp_path / "mock_calls.jsonl"
+    fake_tar = tmp_path / "fake_w3_reports.tar.gz"
+    import tarfile
+
+    stage = tmp_path / "b1_train_reports"
+    stage.mkdir()
+    (stage / "status.json").write_text('{"ok": true}\n', encoding="utf-8")
+    with tarfile.open(fake_tar, "w:gz") as tf:
+        tf.add(stage, arcname="b1_train_reports")
+
+    mock_bin = tmp_path / "mock_colab"
+    mock_bin.write_text(
+        f"""#!{shutil.which("python3") or "/usr/bin/python3"}
+import json, shutil, sys, tarfile
+from pathlib import Path
+
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+entry = {{"cmd": cmd, "args": args}}
+if cmd == "upload" and len(args) >= 4:
+    with tarfile.open(args[3], "r:gz") as tf:
+        entry["has_train_job"] = "scripts/colab_b1_train_job.py" in tf.getnames()
+        entry["has_readme"] = "RESEARCH.md" in tf.getnames()
+with Path({str(log_p)!r}).open("a", encoding="utf-8") as f:
+    f.write(json.dumps(entry) + "\\n")
+if cmd == "usage":
+    print("Current balance: 340.50 compute units")
+    sys.exit(0)
+if cmd == "download":
+    shutil.copy2({str(fake_tar)!r}, args[-1])
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IEXEC)
+
+    # Invalid phase must fail immediately before provisioning
+    bad = subprocess.run(
+        ["bash", str(runner_sh), "--phase", "typo_phase", "--colab-bin", str(mock_bin)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+
+    import os
+    ledger_tmp = tmp_path / "cu_ledger.jsonl"
+    env_sub = os.environ.copy()
+    env_sub["CU_LEDGER_FILE"] = str(ledger_tmp)
+    proc = subprocess.run(
+        [
+            "bash",
+            str(runner_sh),
+            "--phase",
+            "encode_benchmark",
+            "--drive-cache",
+            "/content/drive/MyDrive/EmbodiedRL_B1",
+            "--out-dir",
+            str(tmp_path / "w3_out"),
+            "--colab-bin",
+            str(mock_bin),
+        ],
+        cwd=repo_root,
+        env=env_sub,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    ledger_row = json.loads(ledger_tmp.read_text(encoding="utf-8").strip())
+    assert ledger_row["phase"] == "week3" and ledger_row["cu_before"] == pytest.approx(340.5)
+    calls = [json.loads(ln) for ln in log_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    cmds = [c["cmd"] for c in calls]
+    assert "drivemount" in cmds and cmds.index("drivemount") < cmds.index("exec")
+    up_call = next(c for c in calls if c["cmd"] == "upload")
+    assert up_call["has_train_job"] is True and up_call["has_readme"] is True
+    assert "stop" in cmds
+    # Verify colab_b1_train_job.py compiles cleanly with Colab CLI env prelude
+    job = repo_root / "scripts" / "colab_b1_train_job.py"
+    compile("import os\nos.environ['B1_PHASE'] = 'train'\n" + job.read_text(), str(job), "exec")
 
 
 def test_b1_torch_unified_101_kv_cache_and_eval_parity(tmp_path: Path) -> None:
@@ -265,3 +394,11 @@ def test_b1_torch_unified_101_kv_cache_and_eval_parity(tmp_path: Path) -> None:
     assert kvp["argmax_match_rate"] == 1.0
     assert kvp["success_to_fail_flips"] == 0
     assert kvp["max_logit_diff"] < 1e-4
+
+    # Verify strict b1.2 missing-LoRA fail & audit variant mismatch guard
+    ckpt_b11 = wrapper.save_checkpoint(tmp_path / "ckpt_b11_guard")
+    wrapper_b12 = GateB1QwenModel.from_config(
+        cfg, d_vis=16, variant="b1.1_code", device="cpu", llm_override=tiny_llm, tokenizer_override=tok
+    )
+    with pytest.raises(ValueError, match="variant mismatch"):
+        wrapper_b12.load_checkpoint(ckpt_b11)

@@ -1,10 +1,15 @@
-"""Remote Colab Pro L4 job script for Gate B1 Week 3 (encode + benchmark + train + eval-val).
+"""Remote Colab Pro L4 job script for Gate B1 Week 3 (`encode_benchmark`, `train`, `eval_semantic`).
 
-Supports persistent Google Drive cache synced to fast local `/content/` working storage with mandatory
-SHA-256 verification on restore, per-stage timeouts, global `B1_MAX_RUNTIME_S` deadline, and `finally:`
-report packing so diagnostics are always rescued before the CU Guard stops the VM.
+Hardened after adversarial Week 3 audit:
+  - Inserts `/content/EmbodiedRL/src` onto `sys.path` and `PYTHONPATH` immediately (prevents `.pth` kernel reload bug).
+  - Expects Google Drive to be mounted via `colab drivemount` BEFORE `colab exec`; fails loudly if missing (never
+    silently drops Drive persistence and loses caches/checkpoints!).
+  - Streams subprocess stdout/stderr line-by-line to `sys.stdout` (Jupyter iopub) with a hard deadline watchdog so
+    live progress and failure tracebacks always appear in `colab_b1_train.log` and `status.json`.
+  - Only syncs newly created splits/feature shards back to Drive using non-destructive atomic file replacement.
 """
 
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -12,25 +17,98 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import traceback
 
 
+VALID_PHASES = ("encode_benchmark", "train", "eval_semantic")
+
+
 def _run_guarded(cmd: list[str], *, env: dict[str, str], stage_timeout_s: int, deadline: float) -> None:
+    """Stream child output live to Jupyter stdout with a hard deadline watchdog and tail error capture."""
     rem = deadline - time.monotonic()
     if rem <= 15.0:
         raise TimeoutError(f"Global runtime guard reached before stage: {' '.join(cmd)}")
     eff_timeout = min(float(stage_timeout_s), rem)
     print(f"[remote-b1-w3] (timeout={eff_timeout:.0f}s) $ {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True, env=env, timeout=eff_timeout)
+
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        errors="replace",
+    )
+    timed_out = threading.Event()
+
+    def _kill_on_timeout() -> None:
+        timed_out.set()
+        try:
+            proc.terminate()
+            time.sleep(3.0)
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(eff_timeout, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    tail: deque[str] = deque(maxlen=40)
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            tail.append(line.rstrip())
+        rc = proc.wait()
+    finally:
+        timer.cancel()
+
+    if timed_out.is_set():
+        raise TimeoutError(f"Stage timed out after {eff_timeout:.0f}s: {' '.join(cmd)}\nTail:\n" + "\n".join(tail))
+    if rc != 0:
+        raise RuntimeError(f"Stage exited with code {rc}: {' '.join(cmd)}\nTail:\n" + "\n".join(tail))
 
 
-def _sync_tree(src: Path, dst: Path, *, label: str) -> None:
+def _sync_tree_safe(src: Path, dst: Path, *, label: str) -> int:
+    """Non-destructive incremental sync (copies only missing or size/mtime-changed files via atomic replace)."""
     if not src.exists():
-        return
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[remote-b1-w3/drive] Syncing {label}: {src} -> {dst}...", flush=True)
-    shutil.copytree(src, dst, dirs_exist_ok=True)
+        return 0
+    dst.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for item in src.rglob("*"):
+        rel = item.relative_to(src)
+        target = dst / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        s_st = item.stat()
+        if target.exists():
+            t_st = target.stat()
+            if t_st.st_size == s_st.st_size and int(t_st.st_mtime) >= int(s_st.st_mtime):
+                continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.parent / f".{target.name}.sync_tmp"
+        shutil.copy2(item, tmp)
+        tmp.replace(target)
+        copied += 1
+    if copied:
+        print(f"[remote-b1-w3/drive] Synced {copied} file(s) ({label}): {src} -> {dst}", flush=True)
+    return copied
+
+
+def _snapshot_tree_mtimes(root: Path) -> dict[str, tuple[int, int]]:
+    if not root.exists():
+        return {}
+    return {
+        str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns)
+        for p in root.rglob("*")
+        if p.is_file()
+    }
 
 
 def _pack_reports(repo_dir: Path, run_dir: Path, status: dict) -> Path:
@@ -41,7 +119,6 @@ def _pack_reports(repo_dir: Path, run_dir: Path, status: dict) -> Path:
     stage.mkdir(parents=True)
     (stage / "status.json").write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
 
-    # Pack lightweight reports (metrics, cost, run_meta, predictions, benchmark, audit, scorecard) — skip giant .pt files!
     keep_exts = {".json", ".jsonl", ".md", ".yaml"}
     if run_dir.exists():
         for f in run_dir.rglob("*"):
@@ -70,15 +147,22 @@ def main() -> None:
     max_runtime_s = float(os.environ.get("B1_MAX_RUNTIME_S", "3600"))
     deadline = time.monotonic() + max_runtime_s
 
-    phase = os.environ.get("B1_PHASE", "benchmark")  # "encode_benchmark" | "train" | "eval_semantic"
-    variant = os.environ.get("B1_VARIANT", "b1.1")
-    clip_mode = os.environ.get("B1_CLIP_MODE", "full")
-    n_pairs = os.environ.get("B1_N_PAIRS", "250")
-    seed = os.environ.get("B1_SEED", "101")
-    max_epochs = os.environ.get("B1_MAX_EPOCHS", "3")
-    encode_modes = os.environ.get("B1_ENCODE_MODES", "full repeat_last repeat_first").split()
+    phase = os.environ.get("B1_PHASE", "encode_benchmark").strip()
+    if phase not in VALID_PHASES:
+        raise ValueError(f"Invalid B1_PHASE='{phase}'; expected one of {VALID_PHASES}")
+
+    variant = os.environ.get("B1_VARIANT", "b1.1").strip()
+    clip_mode = os.environ.get("B1_CLIP_MODE", "full").strip()
+    n_pairs = os.environ.get("B1_N_PAIRS", "250").strip()
+    seed = os.environ.get("B1_SEED", "101").strip()
+    max_epochs = os.environ.get("B1_MAX_EPOCHS", "3").strip()
+    run_tests = os.environ.get("B1_RUN_TESTS", "1").strip() == "1"
+    train_encode_modes = os.environ.get("B1_TRAIN_ENCODE_MODES", "full repeat_last repeat_first").split()
+    val_encode_modes = os.environ.get(
+        "B1_VAL_ENCODE_MODES", "full repeat_last repeat_first shuffle_frames reverse_frames"
+    ).split()
     drive_root_str = os.environ.get("B1_DRIVE_CACHE_DIR", "").strip()
-    run_name = os.environ.get("B1_RUN_NAME", f"{variant}_{clip_mode}_p{n_pairs}_s{seed}")
+    run_name = os.environ.get("B1_RUN_NAME", f"{variant}_{clip_mode}_p{n_pairs}_s{seed}").strip()
 
     repo_dir = Path("/content/EmbodiedRL")
     run_dir = repo_dir / "runs" / "b1" / run_name
@@ -98,6 +182,13 @@ def main() -> None:
     }
 
     try:
+        # Fail loudly BEFORE paying for install/compute if Drive cache was requested without `colab drivemount`!
+        if drive_root is not None and not Path("/content/drive/MyDrive").exists():
+            raise RuntimeError(
+                f"B1_DRIVE_CACHE_DIR='{drive_root}' requested, but /content/drive/MyDrive is not mounted! "
+                "Mount Drive via `colab drivemount -s <session> /content/drive` before `colab exec`."
+            )
+
         repo_dir.mkdir(parents=True, exist_ok=True)
         _run_guarded(
             ["tar", "-xzf", "/content/embodied_rl_src.tar.gz", "-C", str(repo_dir)],
@@ -106,12 +197,16 @@ def main() -> None:
             deadline=deadline,
         )
         os.chdir(repo_dir)
+        src_path = str(repo_dir / "src")
+        if src_path not in sys.path:
+            sys.path.insert(0, src_path)
         status["stages_completed"].append("unpack")
 
         env = os.environ.copy()
         env["MUJOCO_GL"] = "egl"
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONPATH"] = f"{src_path}:{env.get('PYTHONPATH', '')}".rstrip(":")
 
         _run_guarded(
             [sys.executable, "-m", "pip", "install", "-q", "mujoco", "peft", "accelerate", "safetensors", "pyyaml", "pytest", "timm", "einops"],
@@ -127,23 +222,21 @@ def main() -> None:
         )
         status["stages_completed"].append("install")
 
-        # Restore persistent Google Drive feature cache & checkpoints onto fast local /content disk (SHA-256 verified on load!)
-        if drive_root is not None:
-            if not Path("/content/drive/MyDrive").exists():
-                print("[remote-b1-w3/drive] Mounting Google Drive...", flush=True)
-                try:
-                    from google.colab import drive  # type: ignore[import-not-found]
+        if run_tests:
+            _run_guarded(
+                [sys.executable, "-m", "pytest", "-q", "tests/test_b1_train_eval.py", "tests/test_b1_model.py"],
+                env=env,
+                stage_timeout_s=180,
+                deadline=deadline,
+            )
+            status["stages_completed"].append("pytest")
 
-                    drive.mount("/content/drive", force_remount=False)
-                except Exception as exc:
-                    print(f"[remote-b1-w3/drive] WARN: Drive mount unavailable ({exc}); continuing on local disk.", flush=True)
-                    drive_root = None
-            if drive_root is not None and drive_root.exists():
-                _sync_tree(drive_root / "data_b1", repo_dir / "data" / "b1", label="Drive->Local data/b1")
-                _sync_tree(drive_root / "runs_b1" / run_name, run_dir, label=f"Drive->Local {run_name}")
-                status["stages_completed"].append("drive_restore")
+        # Restore persistent Google Drive feature cache & checkpoints onto fast local /content disk
+        if drive_root is not None and drive_root.exists():
+            _sync_tree_safe(drive_root / "data_b1", repo_dir / "data" / "b1", label="Drive->Local data/b1")
+            _sync_tree_safe(drive_root / "runs_b1" / run_name, run_dir, label=f"Drive->Local {run_name}")
+            status["stages_completed"].append("drive_restore")
 
-        # Ensure train & val splits exist locally (skip if already restored from Drive!)
         from embodied_rl.b1.dataset import get_dataset_dir, load_b1_config
 
         cfg = load_b1_config("configs/gate_b1.yaml")
@@ -157,16 +250,28 @@ def main() -> None:
                 deadline=deadline,
             )
             status["stages_completed"].append("collect_" + "_".join(missing_splits))
+            if drive_root is not None:
+                for sp in missing_splits:
+                    _sync_tree_safe(
+                        ds_dir / "splits" / sp,
+                        drive_root / "data_b1" / ds_dir.name / "splits" / sp,
+                        label=f"Local->Drive split/{sp}",
+                    )
 
-        # Encode missing V-JEPA 2.1 caches in isolated subprocesses (safe resume + SHA-256 verified)
-        modes_needed = encode_modes if phase == "encode_benchmark" else [clip_mode]
-        for sp in ("train", "val"):
+        # Snapshot existing feature shards so we ONLY sync back to Drive when new shards were actually encoded!
+        feats_before = _snapshot_tree_mtimes(ds_dir / "features")
+        if phase == "encode_benchmark":
+            split_mode_plan = [("train", train_encode_modes), ("val", val_encode_modes)]
+        else:
+            split_mode_plan = [("train", [clip_mode]), ("val", [clip_mode])]
+
+        for sp, modes in split_mode_plan:
             _run_guarded(
                 [
                     sys.executable, "scripts/gate_b1.py", "encode",
                     "--config", "configs/gate_b1.yaml",
                     "--split", sp,
-                    "--modes", *modes_needed,
+                    "--modes", *modes,
                     "--batch-size", "16",
                 ],
                 env=env,
@@ -175,9 +280,13 @@ def main() -> None:
             )
         status["stages_completed"].append("encode")
 
-        if drive_root is not None:
-            _sync_tree(ds_dir / "features", drive_root / "data_b1" / ds_dir.name / "features", label="Local->Drive features")
-            _sync_tree(ds_dir / "splits", drive_root / "data_b1" / ds_dir.name / "splits", label="Local->Drive splits")
+        feats_after = _snapshot_tree_mtimes(ds_dir / "features")
+        if drive_root is not None and feats_after != feats_before:
+            _sync_tree_safe(
+                ds_dir / "features",
+                drive_root / "data_b1" / ds_dir.name / "features",
+                label="Local->Drive features",
+            )
 
         if phase == "encode_benchmark":
             _run_guarded(
@@ -213,28 +322,44 @@ def main() -> None:
             _run_guarded(cmd, env=env, stage_timeout_s=int(max_runtime_s), deadline=deadline)
             status["stages_completed"].append(f"train_{variant}")
 
-            # Automatically run Experiment A semantic transfer + language regression on ckpt_best when prompt_mode is English!
             ckpt_best = run_dir / "ckpt_best"
             if ckpt_best.exists() and variant != "b1.1_code" and clip_mode == "full":
-                _run_guarded(
-                    [
+                for pmode in ("paraphrase", "semantic_transfer"):
+                    ev_cmd = [
                         sys.executable, "scripts/gate_b1.py", "eval-val",
                         "--config", "configs/gate_b1.yaml",
                         "--split", "val",
                         "--variant", variant,
                         "--checkpoint", str(ckpt_best),
-                        "--prompt-mode", "semantic_transfer",
-                        "--language-regression",
-                        "--kv-parity",
-                        "--out-json", str(run_dir / "eval_val_semantic_transfer.json"),
-                    ],
-                    env=env,
-                    stage_timeout_s=600,
-                    deadline=deadline,
-                )
-                status["stages_completed"].append("eval_semantic_transfer")
+                        "--prompt-mode", pmode,
+                        "--out-json", str(run_dir / f"eval_val_{pmode}.json"),
+                    ]
+                    if pmode == "semantic_transfer":
+                        ev_cmd += ["--language-regression", "--kv-parity"]
+                    _run_guarded(ev_cmd, env=env, stage_timeout_s=600, deadline=deadline)
+                    status["stages_completed"].append(f"eval_{pmode}")
             if drive_root is not None:
-                _sync_tree(run_dir, drive_root / "runs_b1" / run_name, label=f"Local->Drive {run_name}")
+                _sync_tree_safe(run_dir, drive_root / "runs_b1" / run_name, label=f"Local->Drive {run_name}")
+        elif phase == "eval_semantic":
+            ckpt_best = run_dir / "ckpt_best"
+            if not ckpt_best.exists():
+                raise FileNotFoundError(f"eval_semantic requires existing checkpoint at {ckpt_best}")
+            for pmode in ("train", "paraphrase", "semantic_transfer"):
+                ev_cmd = [
+                    sys.executable, "scripts/gate_b1.py", "eval-val",
+                    "--config", "configs/gate_b1.yaml",
+                    "--split", "val",
+                    "--variant", variant,
+                    "--checkpoint", str(ckpt_best),
+                    "--prompt-mode", pmode,
+                    "--out-json", str(run_dir / f"eval_val_{pmode}.json"),
+                ]
+                if pmode == "semantic_transfer":
+                    ev_cmd += ["--language-regression", "--kv-parity"]
+                _run_guarded(ev_cmd, env=env, stage_timeout_s=600, deadline=deadline)
+                status["stages_completed"].append(f"eval_{pmode}")
+            if drive_root is not None:
+                _sync_tree_safe(run_dir, drive_root / "runs_b1" / run_name, label=f"Local->Drive {run_name}")
 
         status["ok"] = True
     except Exception as exc:
