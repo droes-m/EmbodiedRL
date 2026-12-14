@@ -132,7 +132,7 @@ if [[ "$PROV_OK" != "1" ]]; then
   echo "[ERROR] Could not allocate Colab $GPU after 5 attempts." >&2
   exit 1
 fi
-sleep 3
+sleep 5
 
 echo "=== Uploading repo archive ($(du -h "$TARBALL" | awk '{print $1}')) ==="
 "$COLAB_BIN" upload -s "$SESSION" "$TARBALL" /content/embodied_rl_src.tar.gz
@@ -164,9 +164,9 @@ for exec_attempt in 1 2; do
     EXEC_OK=1
     break
   fi
-  if [[ "$exec_attempt" -eq 1 && ! -s "$LOG_FILE" ]]; then
-    echo "[Retry] Initial colab exec handshake dropped before output; retrying once in 5s..." >&2
-    sleep 5
+  if [[ "$exec_attempt" -eq 1 ]] && { [[ ! -s "$LOG_FILE" ]] || { grep -q "Connection was lost" "$LOG_FILE" && ! grep -q "\[remote-b1\]" "$LOG_FILE"; }; }; then
+    echo "[Retry] Initial colab exec handshake dropped before remote job started; retrying once in 6s..." >&2
+    sleep 6
     continue
   fi
   exit "$EXEC_RC"
