@@ -254,7 +254,21 @@ sleep 5
 
 if [[ -n "$DRIVE_CACHE" ]]; then
   echo "=== Mounting Google Drive on Colab VM (/content/drive) ==="
-  "$COLAB_BIN" drivemount -s "$SESSION" /content/drive
+  DM_OK=0
+  for dm_try in 1 2 3; do
+    if "$COLAB_BIN" drivemount -s "$SESSION" /content/drive; then
+      DM_OK=1
+      break
+    fi
+    if [[ "$dm_try" -lt 3 ]]; then
+      echo "[Retry $dm_try/3] colab drivemount dropped/failed; retrying in 8s..." >&2
+      sleep 8
+    fi
+  done
+  if [[ "$DM_OK" != "1" ]]; then
+    echo "[ERROR] Failed to mount Google Drive on Colab VM after 3 attempts." >&2
+    exit 1
+  fi
 fi
 
 echo "=== Uploading repo archive ($(du -h "$TARBALL" | awk '{print $1}')) ==="
