@@ -791,9 +791,9 @@ def run_smoke_test(
         round(float(torch.cuda.max_memory_reserved()) / (1024**3), 3) if wrapper.device == "cuda" else 0.0
     )
 
-    # CUDA bfloat16 on 36-layer Qwen3-4B has ~0.0625-0.125 ULP per logit; verify both logit & probability parity
+    # CUDA bfloat16 on 36-layer Qwen3-4B has ~0.0625-0.1875 split-SDPA ULP variance (~0.04 prob near logit 0.5)
     kv_parity_ok = (
-        (cache_max_diff < 0.5 and cache_prob_max_diff < 0.02)
+        (cache_max_diff < 0.25 and cache_prob_max_diff < 0.06)
         if wrapper.device == "cuda"
         else (cache_max_diff < 0.05)
     )

@@ -160,15 +160,21 @@ def main() -> None:
         status["stages_completed"].append("probe_dev")
 
         if run_smoke:
+            smoke_failures: list[str] = []
             for var in variants:
                 print(f"\n=== Step 4 ({var}): Technical Coupling Smoke Test on Qwen3-4B ===", flush=True)
-                _run_guarded(
-                    [sys.executable, "scripts/gate_b1.py", "smoke", "--config", "configs/gate_b1.yaml", "--split", "dev", "--variant", var],
-                    env=env,
-                    stage_timeout_s=480,
-                    deadline=deadline,
-                )
-                status["stages_completed"].append(f"smoke_{var}")
+                try:
+                    _run_guarded(
+                        [sys.executable, "scripts/gate_b1.py", "smoke", "--config", "configs/gate_b1.yaml", "--split", "dev", "--variant", var],
+                        env=env,
+                        stage_timeout_s=480,
+                        deadline=deadline,
+                    )
+                    status["stages_completed"].append(f"smoke_{var}")
+                except Exception as var_exc:
+                    smoke_failures.append(f"{var}: {var_exc}")
+            if smoke_failures:
+                raise RuntimeError("Smoke test failed for: " + "; ".join(smoke_failures))
 
         status["ok"] = True
     except Exception as exc:
