@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Google Colab Pro L4 runner for Gate B1 Week 3 (`encode_benchmark` & `train` phases).
+#
+# Safety & reproducibility guarantees:
+#   - Exact `google-colab-cli 0.8.1` syntax, clean archive including `RESEARCH.md`, zero credentials in `--env`.
+#   - Hard wall-clock runtime cap (`--max-runtime`), report rescue on failure, and loud stop verification (exit 99).
+#   - Automatically records real CU spend (`cu_before -> cu_after`) into `runs/b1/cu_ledger.jsonl` for the dashboard!
+#
+# Usage:
+#   # Phase 3B (Encode persistent cache + CUDA-synced 20-update & 50-history throughput benchmark):
+#   caffeinate -i ./scripts/run_b1_colab_train.sh --phase encode_benchmark --drive-cache /content/drive/MyDrive/EmbodiedRL_B1 --max-runtime 2400
+#
+#   # Phase 3C Pilot (500 histories = 250 pairs, seed 101):
+#   caffeinate -i ./scripts/run_b1_colab_train.sh --phase train --variant b1.1 --n-pairs 250 --seed 101 --drive-cache /content/drive/MyDrive/EmbodiedRL_B1 --max-runtime 2400
+
+set -euo pipefail
+
+GPU="L4"
+SESSION="embodied_b1_w3"
+PHASE="encode_benchmark"
+VARIANT="b1.1"
+CLIP_MODE="full"
+N_PAIRS="250"
+SEED="101"
+MAX_EPOCHS="3"
+ENCODE_MODES="full repeat_last repeat_first"
+DRIVE_CACHE=""
+MAX_RUNTIME_S="3600"
+COLAB_BIN="${COLAB_BIN:-colab}"
+OUT_DIR="runs/b1/week3"
+CU_PHASE="week3"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --gpu) GPU="$2"; shift 2 ;;
+    --session) SESSION="$2"; shift 2 ;;
+    --phase) PHASE="$2"; shift 2 ;;
+    --variant) VARIANT="$2"; shift 2 ;;
+    --clip-mode) CLIP_MODE="$2"; shift 2 ;;
+    --n-pairs) N_PAIRS="$2"; shift 2 ;;
+    --seed) SEED="$2"; shift 2 ;;
+    --max-epochs) MAX_EPOCHS="$2"; shift 2 ;;
+    --encode-modes) ENCODE_MODES="$2"; shift 2 ;;
+    --drive-cache) DRIVE_CACHE="$2"; shift 2 ;;
+    --max-runtime) MAX_RUNTIME_S="$2"; shift 2 ;;
+    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --cu-phase) CU_PHASE="$2"; shift 2 ;;
+    --colab-bin) COLAB_BIN="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1" >&2; exit 1 ;;
+  esac
+done
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+if ! command -v "$COLAB_BIN" >/dev/null 2>&1; then
+  echo "Error: '$COLAB_BIN' CLI not found." >&2
+  exit 1
+fi
+
+RUN_NAME="${VARIANT}_${CLIP_MODE}_p${N_PAIRS}_s${SEED}"
+RUN_OUT_DIR="${OUT_DIR}/${PHASE}_${RUN_NAME}"
+mkdir -p "$RUN_OUT_DIR" "runs/b1"
+
+TARBALL="/tmp/embodied_rl_b1_w3_${SESSION}_$$.tar.gz"
+LOG_FILE="${RUN_OUT_DIR}/colab_b1_train.log"
+OUT_TAR="/tmp/b1_train_reports_${SESSION}_$$.tar.gz"
+SESSION_ACTIVE="0"
+REPORTS_DOWNLOADED="0"
+
+_read_cu_balance() {
+  "$COLAB_BIN" usage 2>/dev/null | awk '/Current balance:/ {print $3}' | head -n 1 || true
+}
+
+CU_BEFORE="$(_read_cu_balance)"
+T_START_EPOCH="$(date +%s)"
+
+download_reports() {
+  if [[ "$SESSION_ACTIVE" != "1" || "$REPORTS_DOWNLOADED" == "1" ]]; then
+    return 0
+  fi
+  echo "=== Downloading Gate B1 Week 3 reports -> $RUN_OUT_DIR/ ==="
+  if "$COLAB_BIN" download -s "$SESSION" /content/b1_train_reports.tar.gz "$OUT_TAR"; then
+    tar -xzf "$OUT_TAR" -C "$RUN_OUT_DIR" || return 1
+    rm -f "$OUT_TAR"
+    REPORTS_DOWNLOADED="1"
+    echo "Extracted reports into $RUN_OUT_DIR/b1_train_reports/"
+  else
+    echo "[ERROR] Failed to retrieve Gate B1 Week 3 reports." >&2
+    return 1
+  fi
+}
+
+cleanup() {
+  local orig_rc=$?
+  set +e
+  rm -f "$TARBALL" "$OUT_TAR"
+  if [[ "$SESSION_ACTIVE" == "1" ]]; then
+    download_reports
+    echo ""
+    echo "[CU Guard] Stopping Colab session '$SESSION'..."
+    local stop_ok=0
+    for stop_try in 1 2; do
+      if "$COLAB_BIN" stop -s "$SESSION"; then
+        stop_ok=1
+        break
+      fi
+      sleep 3
+    done
+    if [[ "$stop_ok" != "1" ]]; then
+      echo "[CU GUARD ERROR] FAILED TO STOP COLAB SESSION '$SESSION'! Run manually: $COLAB_BIN stop -s $SESSION" >&2
+      "$COLAB_BIN" usage >&2 || true
+      exit 99
+    fi
+    SESSION_ACTIVE="0"
+    echo "[CU Guard] Verified session '$SESSION' stopped."
+    local cu_after
+    cu_after="$(_read_cu_balance)"
+    local t_end
+    t_end="$(date +%s)"
+    local elapsed=$((t_end - T_START_EPOCH))
+    if [[ -n "$CU_BEFORE" && -n "$cu_after" ]]; then
+      local cu_spent
+      cu_spent="$(awk -v b="$CU_BEFORE" -v a="$cu_after" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.3f", d }')"
+      printf '{"timestamp":%s,"phase":"%s","job":"%s","variant":"%s","gpu":"%s","elapsed_s":%s,"cu_before":%s,"cu_after":%s,"cu_spent":%s}\n' \
+        "$t_end" "$CU_PHASE" "$PHASE" "$VARIANT" "$GPU" "$elapsed" "$CU_BEFORE" "$cu_after" "$cu_spent" \
+        >> "runs/b1/cu_ledger.jsonl"
+      echo "[CU Guard] Logged spend: ${cu_spent} CU (${CU_BEFORE} -> ${cu_after}) into runs/b1/cu_ledger.jsonl"
+    fi
+    "$COLAB_BIN" usage || true
+  fi
+  exit "$orig_rc"
+}
+trap cleanup EXIT INT TERM
+
+rm -f "$TARBALL"
+COPYFILE_DISABLE=1 tar -czf "$TARBALL" \
+  --exclude=".git" \
+  --exclude=".venv" \
+  --exclude="__pycache__" \
+  --exclude=".pytest_cache" \
+  --exclude="runs" \
+  --exclude="data" \
+  --exclude="*.pyc" \
+  --exclude="*.safetensors" \
+  pyproject.toml RESEARCH.md configs scripts src tests
+
+echo "=== Provisioning Colab $GPU (session=$SESSION, phase=$PHASE, variant=$VARIANT, n_pairs=$N_PAIRS, max_runtime=${MAX_RUNTIME_S}s) ==="
+PROV_OK=0
+for attempt in 1 2 3 4 5; do
+  if "$COLAB_BIN" new -s "$SESSION" --gpu "$GPU"; then
+    PROV_OK=1
+    SESSION_ACTIVE="1"
+    break
+  fi
+  if [[ "$attempt" -lt 5 ]]; then
+    echo "[Retry $attempt/5] Colab $GPU allocation failed; retrying in 20s..." >&2
+    sleep 20
+  fi
+done
+if [[ "$PROV_OK" != "1" ]]; then
+  echo "[ERROR] Could not allocate Colab $GPU after 5 attempts." >&2
+  exit 1
+fi
+sleep 5
+
+echo "=== Uploading repo archive ($(du -h "$TARBALL" | awk '{print $1}')) ==="
+"$COLAB_BIN" upload -s "$SESSION" "$TARBALL" /content/embodied_rl_src.tar.gz
+
+ENV_ARGS=(
+  --env "B1_PHASE=$PHASE"
+  --env "B1_VARIANT=$VARIANT"
+  --env "B1_CLIP_MODE=$CLIP_MODE"
+  --env "B1_N_PAIRS=$N_PAIRS"
+  --env "B1_SEED=$SEED"
+  --env "B1_MAX_EPOCHS=$MAX_EPOCHS"
+  --env "B1_ENCODE_MODES=$ENCODE_MODES"
+  --env "B1_DRIVE_CACHE_DIR=$DRIVE_CACHE"
+  --env "B1_RUN_NAME=$RUN_NAME"
+  --env "B1_MAX_RUNTIME_S=$MAX_RUNTIME_S"
+)
+
+EXEC_TIMEOUT=$((MAX_RUNTIME_S + 120))
+echo "=== Executing Gate B1 Week 3 job on $GPU (timeout=${EXEC_TIMEOUT}s, log: $LOG_FILE) ==="
+
+EXEC_OK=0
+for exec_attempt in 1 2; do
+  : > "$LOG_FILE"
+  set +e
+  "$COLAB_BIN" exec -s "$SESSION" \
+    --timeout "$EXEC_TIMEOUT" \
+    "${ENV_ARGS[@]}" \
+    -f scripts/colab_b1_train_job.py 2>&1 | tee "$LOG_FILE"
+  EXEC_RC="${PIPESTATUS[0]}"
+  set -e
+  if [[ "$EXEC_RC" -eq 0 ]]; then
+    EXEC_OK=1
+    break
+  fi
+  if [[ "$exec_attempt" -eq 1 ]] && { [[ ! -s "$LOG_FILE" ]] || { grep -q "Connection was lost" "$LOG_FILE" && ! grep -q "\[remote-b1-w3\]" "$LOG_FILE"; }; }; then
+    echo "[Retry] Initial colab exec handshake dropped before remote job started; retrying once in 6s..." >&2
+    sleep 6
+    continue
+  fi
+  exit "$EXEC_RC"
+done
+if [[ "$EXEC_OK" != "1" ]]; then
+  exit 1
+fi
+
+download_reports

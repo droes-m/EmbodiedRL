@@ -229,12 +229,215 @@ def _cmd_smoke(args: argparse.Namespace) -> None:
         sys.exit(4)
 
 
-def _cmd_not_yet(args: argparse.Namespace) -> None:
-    print(
-        f"[GateB1] Subcommand '{args.command}' is scheduled for Week 3-4 in docs/GATE_B1_IMPLEMENTATIEPLAN.md.",
-        file=sys.stderr,
+def _cmd_train(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.train import train_b1_variant
+
+    cfg = load_b1_config(args.config)
+    res = train_b1_variant(
+        cfg,
+        variant=args.variant,
+        clip_mode=args.clip_mode,
+        train_split=args.train_split,
+        val_split=args.val_split,
+        n_pairs=args.n_pairs,
+        seed=args.seed,
+        max_epochs=args.max_epochs,
+        run_dir=args.run_dir,
+        out_dir=args.out_dir,
+        resume=not args.no_resume,
+        max_updates=args.max_updates,
+        val_max_pairs=args.val_max_pairs,
+        drive_sync_dir=args.drive_sync_dir,
     )
-    sys.exit(1)
+    print(json.dumps(res, indent=2), flush=True)
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.train import benchmark_b1_throughput
+
+    cfg = load_b1_config(args.config)
+    rep = benchmark_b1_throughput(
+        cfg,
+        variant=args.variant,
+        train_split=args.train_split,
+        val_split=args.val_split,
+        n_warmup_updates=args.warmup_updates,
+        n_timed_updates=args.timed_updates,
+        n_eval_histories=args.eval_histories,
+        out_dir=args.out_dir,
+        report_path=args.out_json,
+    )
+    print(json.dumps(rep, indent=2), flush=True)
+
+
+def _cmd_eval_val(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.dataset import get_dataset_dir
+    from embodied_rl.b1.evaluate import (
+        evaluate_b1_model_split,
+        evaluate_language_regression,
+        evaluate_train_to_eval_baselines,
+        verify_predictions_with_mujoco,
+    )
+    from embodied_rl.b1.model import GateB1QwenModel
+    from embodied_rl.b1.vision import load_split_manifest, load_vision_cache, resolve_vision_cache_dir
+
+    cfg = load_b1_config(args.config)
+    ds_dir = get_dataset_dir(cfg, out_dir=args.out_dir)
+    out: dict = {"split": args.split, "prompt_mode": args.prompt_mode, "clip_mode": args.clip_mode}
+
+    if args.baselines:
+        out["baselines"] = evaluate_train_to_eval_baselines(
+            cfg,
+            train_split=args.train_split,
+            eval_split=args.split,
+            n_pairs=args.n_pairs,
+            seed=args.seed,
+            out_dir=args.out_dir,
+            include_vjepa_mlp=not args.no_vjepa_mlp,
+        )
+
+    if args.checkpoint is not None:
+        manifest = load_split_manifest(ds_dir, args.split)
+        cdir = resolve_vision_cache_dir(cfg, args.split, out_dir=args.out_dir, clip_mode=args.clip_mode)
+        feats, vis_meta = load_vision_cache(
+            cdir, verify_checksums=True, expected_history_ids={str(r["history_id"]) for r in manifest}
+        )
+        labels = [
+            json.loads(ln)
+            for ln in (ds_dir / "splits" / args.split / "labels.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        wrapper = GateB1QwenModel.from_config(cfg, d_vis=int(vis_meta["d_vis"]), variant=args.variant)
+        wrapper.load_checkpoint(args.checkpoint)
+        pred_path = args.predictions_out or (Path(args.checkpoint).parent / f"predictions_{args.split}_{args.prompt_mode}_{args.clip_mode}.jsonl")
+        rep = evaluate_b1_model_split(
+            wrapper,
+            cfg,
+            feats,
+            labels,
+            split_name=args.split,
+            prompt_mode=args.prompt_mode,
+            max_pairs=args.max_pairs,
+            predictions_path=pred_path,
+            run_kv_parity_check=args.kv_parity,
+            n_kv_parity_histories=args.kv_parity_n,
+        )
+        out["model_eval"] = rep
+        if args.language_regression:
+            out["language_regression"] = evaluate_language_regression(wrapper, cfg)
+        if args.mujoco_replay and pred_path.exists():
+            preds = [json.loads(ln) for ln in pred_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            out["mujoco_replay"] = verify_predictions_with_mujoco(cfg, preds, labels, max_verify=32)
+
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(out, indent=2), flush=True)
+
+
+def _cmd_freeze(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.evaluate import evaluate_train_to_eval_baselines, freeze_b1_selection
+
+    cfg = load_b1_config(args.config)
+    base_res = evaluate_train_to_eval_baselines(
+        cfg, train_split=args.train_split, eval_split="val", out_dir=args.out_dir, include_vjepa_mlp=True
+    )
+    # Pick strongest cheap baseline on val
+    cheap_cands = []
+    for key in ("no_image_fixed", "enhanced_rgb_ridge", "vjepa_mlp_probe"):
+        if base_res.get(key) and base_res[key].get("overall_success") is not None:
+            cheap_cands.append((float(base_res[key]["overall_success"]), key, base_res[key]["per_root_success"]))
+    cheap_cands.sort(reverse=True)
+    best_b_succ, best_b_name, best_b_roots = cheap_cands[0]
+
+    sel = freeze_b1_selection(
+        args.run,
+        cfg,
+        qwen_run_dirs=args.qwen_runs,
+        strongest_cheap_baseline=best_b_name,
+        baseline_val_success=best_b_succ,
+        baseline_val_per_root=best_b_roots,
+    )
+    print(json.dumps(sel, indent=2), flush=True)
+
+
+def _cmd_evaluate(args: argparse.Namespace) -> None:
+    import numpy as np
+    from embodied_rl.b1.dataset import get_dataset_dir
+    from embodied_rl.b1.evaluate import (
+        compute_paired_bootstrap,
+        evaluate_b1_model_split,
+        evaluate_train_to_eval_baselines,
+        generate_b1_scorecard_md,
+        select_end_review_examples,
+        verify_freeze_lock,
+    )
+    from embodied_rl.b1.model import GateB1QwenModel
+    from embodied_rl.b1.vision import load_split_manifest, load_vision_cache, resolve_vision_cache_dir
+
+    cfg = load_b1_config(args.config)
+    sel = verify_freeze_lock(args.lock, cfg)
+    ds_dir = get_dataset_dir(cfg, out_dir=args.out_dir)
+    out_root = Path(args.lock).parent
+
+    for split_name in args.split:
+        base_res = evaluate_train_to_eval_baselines(
+            cfg, train_split="train", eval_split=split_name, out_dir=args.out_dir, include_vjepa_mlp=True
+        )
+        base_key = sel["strongest_cheap_baseline"]
+        base_summary = base_res[base_key]
+
+        manifest = load_split_manifest(ds_dir, split_name)
+        cdir = resolve_vision_cache_dir(cfg, split_name, out_dir=args.out_dir, clip_mode="full")
+        feats, vis_meta = load_vision_cache(
+            cdir, verify_checksums=True, expected_history_ids={str(r["history_id"]) for r in manifest}
+        )
+        labels = [
+            json.loads(ln)
+            for ln in (ds_dir / "splits" / split_name / "labels.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+
+        seed_evals = []
+        sem_evals = []
+        per_root_accum: dict[str, list[float]] = {}
+        first_preds: list[dict] = []
+        for run_info in sel["selected_qwen_runs"]:
+            wrapper = GateB1QwenModel.from_config(
+                cfg, d_vis=int(vis_meta["d_vis"]), variant=run_info["variant"]
+            )
+            wrapper.load_checkpoint(run_info["checkpoint_dir"])
+            p_path = out_root / f"predictions_{split_name}_{run_info['variant']}_s{run_info['seed']}.jsonl"
+            ev = evaluate_b1_model_split(
+                wrapper, cfg, feats, labels, split_name=split_name, prompt_mode="train", predictions_path=p_path
+            )
+            seed_evals.append({"seed": run_info["seed"], "eval": ev})
+            for rid, val in ev["task_metrics"]["per_root_success"].items():
+                per_root_accum.setdefault(rid, []).append(float(val))
+            if not first_preds and p_path.exists():
+                first_preds = [json.loads(ln) for ln in p_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if args.semantic_transfer:
+                sev = evaluate_b1_model_split(
+                    wrapper, cfg, feats, labels, split_name=split_name, prompt_mode="semantic_transfer"
+                )
+                sem_evals.append({"seed": run_info["seed"], "eval": sev})
+
+        mean_per_root = {rid: float(np.mean(vs)) for rid, vs in per_root_accum.items()}
+        boot = compute_paired_bootstrap(mean_per_root, base_summary["per_root_success"], n_resamples=10000, seed=42)
+        q_main = seed_evals[0]["eval"]["task_metrics"]
+        end_rev = select_end_review_examples(first_preds, labels, seed=101) if first_preds else None
+        md = generate_b1_scorecard_md(
+            title=f"Gate B1 Blind Evaluation ({sel['selected_qwen_variant']} vs {base_key})",
+            split_name=split_name,
+            qwen_summary=q_main,
+            baseline_summary=base_summary,
+            bootstrap=boot,
+            obs_metrics=seed_evals[0]["eval"]["obs_metrics"],
+            semantic_transfer_summary=sem_evals[0]["eval"]["task_metrics"] if sem_evals else None,
+            end_review_examples=end_rev,
+            out_path=out_root / f"scorecard_{split_name}.md",
+        )
+        print(md, flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -304,10 +507,72 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--seed", type=int, default=101)
     p_smk.set_defaults(func=_cmd_smoke)
 
-    for stub_name in ("sweep", "freeze", "evaluate"):
-        p_stub = sub.add_parser(stub_name, help=f"(Week 3-4) Gate B1 {stub_name} pipeline stage.")
-        p_stub.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
-        p_stub.set_defaults(func=_cmd_not_yet)
+    p_tr = sub.add_parser("train", help="Week 3: Train B1.1 / B1.1_code / B1.2 with hard negatives, warmup, and resume.")
+    p_tr.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_tr.add_argument("--variant", choices=["b1.1", "b1.1_code", "b1.2"], default="b1.1")
+    p_tr.add_argument("--clip-mode", choices=["full", "repeat_last", "repeat_first"], default="full")
+    p_tr.add_argument("--train-split", type=str, default="train")
+    p_tr.add_argument("--val-split", type=str, default="val")
+    p_tr.add_argument("--n-pairs", type=int, default=None, help="Nested pair subset (e.g. 50, 250, 1000).")
+    p_tr.add_argument("--seed", type=int, default=101)
+    p_tr.add_argument("--max-epochs", type=int, default=None)
+    p_tr.add_argument("--max-updates", type=int, default=None)
+    p_tr.add_argument("--val-max-pairs", type=int, default=None)
+    p_tr.add_argument("--run-dir", type=Path, default=None)
+    p_tr.add_argument("--out-dir", type=Path, default=None)
+    p_tr.add_argument("--drive-sync-dir", type=Path, default=None)
+    p_tr.add_argument("--no-resume", action="store_true")
+    p_tr.set_defaults(func=_cmd_train)
+
+    p_bm = sub.add_parser("benchmark", help="Phase 3B: CUDA-synced 20-update & 50-history throughput + KV action parity.")
+    p_bm.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_bm.add_argument("--variant", choices=["b1.1", "b1.1_code", "b1.2"], default="b1.1")
+    p_bm.add_argument("--train-split", type=str, default="train")
+    p_bm.add_argument("--val-split", type=str, default="val")
+    p_bm.add_argument("--warmup-updates", type=int, default=3)
+    p_bm.add_argument("--timed-updates", type=int, default=20)
+    p_bm.add_argument("--eval-histories", type=int, default=50)
+    p_bm.add_argument("--out-dir", type=Path, default=None)
+    p_bm.add_argument("--out-json", type=Path, default=None)
+    p_bm.set_defaults(func=_cmd_benchmark)
+
+    p_ev = sub.add_parser("eval-val", help="Evaluate checkpoint and/or baselines on val (supports semantic_transfer & KV parity).")
+    p_ev.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_ev.add_argument("--split", type=str, default="val")
+    p_ev.add_argument("--train-split", type=str, default="train")
+    p_ev.add_argument("--variant", choices=["b1.1", "b1.1_code", "b1.2"], default="b1.1")
+    p_ev.add_argument("--checkpoint", type=Path, default=None)
+    p_ev.add_argument("--clip-mode", choices=["full", "repeat_last", "repeat_first", "shuffle_frames", "reverse_frames"], default="full")
+    p_ev.add_argument("--prompt-mode", choices=["train", "paraphrase", "semantic_transfer", "arbitrary_code"], default="train")
+    p_ev.add_argument("--n-pairs", type=int, default=None)
+    p_ev.add_argument("--max-pairs", type=int, default=None)
+    p_ev.add_argument("--seed", type=int, default=101)
+    p_ev.add_argument("--baselines", action="store_true")
+    p_ev.add_argument("--no-vjepa-mlp", action="store_true")
+    p_ev.add_argument("--kv-parity", action="store_true")
+    p_ev.add_argument("--kv-parity-n", type=int, default=16)
+    p_ev.add_argument("--language-regression", action="store_true")
+    p_ev.add_argument("--mujoco-replay", action="store_true")
+    p_ev.add_argument("--predictions-out", type=Path, default=None)
+    p_ev.add_argument("--out-dir", type=Path, default=None)
+    p_ev.add_argument("--out-json", type=Path, default=None)
+    p_ev.set_defaults(func=_cmd_eval_val)
+
+    p_fr = sub.add_parser("freeze", help="Freeze winning Qwen variant & strongest cheap baseline on val into selection.json.")
+    p_fr.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_fr.add_argument("--run", type=Path, required=True, help="Output directory for selection.json.")
+    p_fr.add_argument("--qwen-runs", type=Path, nargs="+", required=True, help="Trained Qwen run dirs containing cost.json & ckpt_best/.")
+    p_fr.add_argument("--train-split", type=str, default="train")
+    p_fr.add_argument("--out-dir", type=Path, default=None)
+    p_fr.set_defaults(func=_cmd_freeze)
+
+    p_te = sub.add_parser("evaluate", help="Blind evaluation on test_id / test_ood using immutable selection.json lock.")
+    p_te.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_te.add_argument("--lock", type=Path, required=True, help="Path to frozen selection.json.")
+    p_te.add_argument("--split", nargs="+", default=["test_id", "test_ood"])
+    p_te.add_argument("--semantic-transfer", action="store_true", help="Also evaluate Experiment A zero-shot semantic transfer.")
+    p_te.add_argument("--out-dir", type=Path, default=None)
+    p_te.set_defaults(func=_cmd_evaluate)
 
     return parser
 

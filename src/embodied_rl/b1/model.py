@@ -39,6 +39,29 @@ def format_offset_phrase(offset_mm: int) -> str:
     return f"{abs(v)} mm downward"
 
 
+def format_cm_offset_phrase(offset_mm: int) -> str:
+    """Format signed millimeter offset into centimetres with unseen wording (Experiment A: semantic transfer)."""
+    v = int(offset_mm)
+    if v == 0:
+        return "zero centimetres sideways (stay centred)"
+    cm = abs(v) / 10.0
+    cm_str = f"{cm:.1f}".rstrip("0").rstrip(".")
+    unit = "centimetre" if abs(cm - 1.0) < 1e-9 else "centimetres"
+    if v > 0:
+        return f"{cm_str} {unit} towards the top"
+    return f"{cm_str} {unit} towards the bottom"
+
+
+def build_arbitrary_action_code_map(cfg: dict[str, Any]) -> dict[int, str]:
+    """Deterministic bijection from the 49 action offsets to opaque codes `K00..K48` (Experiment B: `b1.1_code`)."""
+    ac = cfg["actions"]
+    offsets = list(range(int(ac["min_offset_mm"]), int(ac["max_offset_mm"]) + 1, int(ac["step_mm"])))
+    seed = int(cfg.get("prompts", {}).get("arbitrary_code_seed", 777))
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(offsets))
+    return {int(off): f"K{int(code_idx):02d}" for off, code_idx in zip(offsets, perm, strict=True)}
+
+
 def format_action_question(
     cfg: dict[str, Any],
     offset_mm: int,
@@ -46,25 +69,58 @@ def format_action_question(
     *,
     paraphrase_test: bool = False,
     template_idx: int = 0,
+    prompt_mode: str | None = None,
 ) -> str:
-    """Format one binary action-outcome question from config templates (train vs held-out paraphrase)."""
+    """Format one binary action-outcome question (`train`, `paraphrase`, `semantic_transfer`, or `arbitrary_code`)."""
     prompts_cfg = cfg["prompts"]
-    templates = prompts_cfg["action_paraphrase_test"] if paraphrase_test else prompts_cfg["action_train"]
-    zones = prompts_cfg["zone_phrases_test"] if paraphrase_test else prompts_cfg["zone_phrases_train"]
-    if goal_name not in zones:
-        raise ValueError(f"Unknown goal_name '{goal_name}'; expected one of {list(zones.keys())}")
-    tmpl = str(templates[template_idx % len(templates)])
-    return tmpl.format(
-        offset_phrase=format_offset_phrase(offset_mm),
-        zone_phrase=str(zones[goal_name]),
-    )
+    mode = prompt_mode if prompt_mode is not None else ("paraphrase" if paraphrase_test else "train")
+    if mode == "train":
+        templates = prompts_cfg["action_train"]
+        zones = prompts_cfg["zone_phrases_train"]
+        if goal_name not in zones:
+            raise ValueError(f"Unknown goal_name '{goal_name}'; expected one of {list(zones.keys())}")
+        tmpl = str(templates[template_idx % len(templates)])
+        return tmpl.format(offset_phrase=format_offset_phrase(offset_mm), zone_phrase=str(zones[goal_name]))
+    if mode == "paraphrase":
+        templates = prompts_cfg["action_paraphrase_test"]
+        zones = prompts_cfg["zone_phrases_test"]
+        if goal_name not in zones:
+            raise ValueError(f"Unknown goal_name '{goal_name}'; expected one of {list(zones.keys())}")
+        tmpl = str(templates[template_idx % len(templates)])
+        return tmpl.format(offset_phrase=format_offset_phrase(offset_mm), zone_phrase=str(zones[goal_name]))
+    if mode == "semantic_transfer":
+        templates = prompts_cfg["semantic_transfer_action"]
+        zones = prompts_cfg["semantic_transfer_zones"]
+        if goal_name not in zones:
+            raise ValueError(f"Unknown goal_name '{goal_name}'; expected one of {list(zones.keys())}")
+        tmpl = str(templates[template_idx % len(templates)])
+        return tmpl.format(cm_phrase=format_cm_offset_phrase(offset_mm), zone_phrase=str(zones[goal_name]))
+    if mode == "arbitrary_code":
+        code_map = build_arbitrary_action_code_map(cfg)
+        target_map = prompts_cfg.get("arbitrary_target_codes", {"upper": "Z1", "lower": "Z2"})
+        if int(offset_mm) not in code_map:
+            raise ValueError(f"Offset {offset_mm} mm missing from arbitrary action code map")
+        if goal_name not in target_map:
+            raise ValueError(f"Unknown goal_name '{goal_name}' for arbitrary target codes")
+        tmpl = str(prompts_cfg.get("arbitrary_code_template", "Execute action {action_code} for target {target_code}. Will the action succeed?"))
+        return tmpl.format(action_code=code_map[int(offset_mm)], target_code=str(target_map[goal_name]))
+    raise ValueError(f"Unsupported prompt_mode '{mode}'")
 
 
-def format_observation_question(cfg: dict[str, Any], obs_kind: str) -> str:
-    obs_map = cfg["prompts"]["observation"]
+def format_observation_question(cfg: dict[str, Any], obs_kind: str, *, semantic_transfer: bool = False) -> str:
+    key = "semantic_transfer_observation" if semantic_transfer else "observation"
+    obs_map = cfg["prompts"][key]
     if obs_kind not in obs_map:
         raise ValueError(f"Unknown obs_kind '{obs_kind}'; expected one of {list(obs_map.keys())}")
     return str(obs_map[obs_kind])
+
+
+def cuda_sync(device: str) -> None:
+    """Explicit CUDA synchronization for accurate GPU timing measurements."""
+    if device == "cuda":
+        import torch
+
+        torch.cuda.synchronize()
 
 
 def build_chat_prompt_with_marker(tokenizer: Any, question: str) -> str:
@@ -301,8 +357,8 @@ class GateB1QwenModel:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        if variant not in ("b1.1", "b1.2"):
-            raise ValueError(f"Week 2 supports variants 'b1.1' or 'b1.2', got '{variant}'")
+        if variant not in ("b1.1", "b1.1_code", "b1.2"):
+            raise ValueError(f"Supported Gate B1 variants are 'b1.1', 'b1.1_code', or 'b1.2', got '{variant}'")
 
         dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
         dtype = torch.bfloat16 if dev == "cuda" else torch.float32
@@ -597,6 +653,54 @@ class GateB1QwenModel:
 
         return torch.cat(all_scores, dim=0)
 
+    def score_history_suite_with_prefix_cache(
+        self,
+        vis_feat_single,
+        cfg: dict[str, Any],
+        offsets_mm: list[int],
+        *,
+        goal_names: list[str] | None = None,
+        obs_kinds: list[str] | None = None,
+        prompt_mode: str = "train",
+        template_idx: int = 0,
+        candidate_batch_size: int = 16,
+    ) -> dict[str, Any]:
+        """Score ALL goals (2x49 actions) + observation questions in ONE shared `[prefix + 144 vis]` KV-cache pass."""
+        g_names = goal_names if goal_names is not None else [str(g["name"]) for g in cfg["goals"]]
+        o_kinds = obs_kinds if obs_kinds is not None else ["direction", "speed", "rotation"]
+        sem_obs = prompt_mode == "semantic_transfer"
+
+        questions: list[str] = []
+        slices: list[tuple[str, str, int, int]] = []
+        for gname in g_names:
+            start = len(questions)
+            for off in offsets_mm:
+                questions.append(
+                    format_action_question(cfg, int(off), gname, prompt_mode=prompt_mode, template_idx=template_idx)
+                )
+            slices.append(("action", gname, start, len(questions)))
+        for okind in o_kinds:
+            start = len(questions)
+            questions.append(format_observation_question(cfg, okind, semantic_transfer=sem_obs))
+            slices.append(("obs", okind, start, len(questions)))
+
+        scores_np = (
+            self.score_candidates_with_prefix_cache(
+                vis_feat_single, questions, candidate_batch_size=candidate_batch_size
+            )
+            .cpu()
+            .numpy()
+            .astype(np.float32)
+        )
+        action_scores: dict[str, np.ndarray] = {}
+        obs_scores: dict[str, float] = {}
+        for kind, name, st, en in slices:
+            if kind == "action":
+                action_scores[name] = scores_np[st:en]
+            else:
+                obs_scores[name] = float(scores_np[st])
+        return {"action_scores": action_scores, "obs_scores": obs_scores}
+
     def save_checkpoint(self, ckpt_dir: Path | str) -> Path:
         import torch
 
@@ -703,10 +807,10 @@ def run_smoke_test(
     best_acc = 0.0
     reached_95_at = None
     curve: list[dict[str, Any]] = []
-    t_train0 = time.perf_counter()
-
     if wrapper.device == "cuda":
         torch.cuda.reset_peak_memory_stats()
+    cuda_sync(wrapper.device)
+    t_train0 = time.perf_counter()
 
     for upd in range(1, max_updates + 1):
         wrapper.train_mode()
@@ -758,6 +862,7 @@ def run_smoke_test(
             reached_95_at = upd
             break
 
+    cuda_sync(wrapper.device)
     train_s = time.perf_counter() - t_train0
 
     # 3) Verify KV-cache prefix scoring equivalence (matched batch size 8 vs 8) & time full 49-action choice
@@ -765,8 +870,10 @@ def run_smoke_test(
     action_qs = [format_action_question(cfg, off, "upper") for off in offsets]
     wrapper.eval_mode()
     with torch.inference_mode():
+        cuda_sync(wrapper.device)
         t_eval0 = time.perf_counter()
         cached_49 = wrapper.score_candidates_with_prefix_cache(vis_batch[0], action_qs, candidate_batch_size=16)
+        cuda_sync(wrapper.device)
         eval_49_s = time.perf_counter() - t_eval0
         cached_8 = wrapper.score_candidates_with_prefix_cache(vis_batch[0], action_qs[:8], candidate_batch_size=8)
         uncached_8 = wrapper.score_binary(vis_batch[0:1].expand(8, -1, -1, -1, -1), action_qs[:8], include_vision=True)

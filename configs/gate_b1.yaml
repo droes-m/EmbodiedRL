@@ -118,6 +118,31 @@ prompts:
     direction: "Is the block moving upward in the image?"
     speed: "Is the block moving faster than 0.22 m/s?"
     rotation: "Is the block rotating clockwise?"
+  # Experiment A: zero-shot semantic transfer (never seen during training; includes mm -> cm conversion!)
+  semantic_transfer_action:
+    - "Slide the pusher {cm_phrase}, then drive it straight forward. Will the orange block enter {zone_phrase}?"
+    - "Position the pusher {cm_phrase} before pushing straight ahead. Does the block reach {zone_phrase}?"
+  semantic_transfer_zones:
+    upper: "the green target closest to the top edge"
+    lower: "the target below the other one"
+  semantic_transfer_observation:
+    direction: "Is the object travelling towards the top of the image?"
+    speed: "Is the object's vertical speed above 22 centimetres per second?"
+    rotation: "Is the object spinning clockwise?"
+  # Experiment B: arbitrary action/target codes (meaningful language vs. opaque tokens on same pretrained Qwen3-4B)
+  arbitrary_code_template: "Execute action {action_code} for target {target_code}. Will the action succeed?"
+  arbitrary_code_seed: 777
+  arbitrary_target_codes:
+    upper: "Z1"
+    lower: "Z2"
+  # Text-only regression benchmark (no visual prefix; checks LLM drift for B1.2 LoRA)
+  language_regression_questions:
+    - "Is 4.8 centimetres equal to 48 millimetres?"
+    - "Is Paris the capital of France?"
+    - "Is water heavier than air at room temperature?"
+    - "Is 15 greater than 42?"
+    - "Does a cube have five faces?"
+    - "Is 100 millimetres shorter than 5 centimetres?"
 
 vision:
   backbone: "vjepa2_1_vit_large_384"
@@ -146,11 +171,17 @@ training:
   seeds: [101, 202, 303]
   lr_projector: 1.0e-4
   lr_lora: 2.0e-5
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.05
+  min_warmup_updates: 20
   grad_clip: 1.0
-  micro_batch: 1
-  grad_accum: 16
+  micro_batch: 4
+  grad_accum: 4
   max_epochs: 3
+  hard_negative_ratios: [0.50, 0.25, 0.25]  # [6-12mm hard, 18-48mm medium, uniform random]
+  kv_parity_eval_histories: 16
   max_cu_budget: 100.0
+  week3_cu_cap: 40.0
 
 audit_gates:
   min_oracle_success: 0.90
