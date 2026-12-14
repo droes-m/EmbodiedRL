@@ -71,8 +71,8 @@ video:
   img_size: 384
   pilot_img_size: 192
   history_frames: 8
-  history_hz: 25
-  history_times_ms: [-280, -240, -200, -160, -120, -80, -40, 0]
+  history_hz: 100
+  history_times_ms: [-70, -60, -50, -40, -30, -20, -10, 0]
   future_times_ms: [280, 320, 360, 400]
 
 # Independent RNG seeds per split (pilot seeds 41-43 and feasibility seed 1401 reserved for dev)
@@ -152,4 +152,6 @@ audit_gates:
   min_oracle_success: 0.90
   min_disjoint_direction_pairs: 0.80
   min_both_goals_solvable_histories: 0.80
+  max_single_frame_direction_acc: 0.80
+  min_temporal_rgb_direction_acc: 0.95
   min_headroom_over_cheap_baseline: 0.10

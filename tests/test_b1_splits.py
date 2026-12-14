@@ -88,8 +88,101 @@ def test_b1_dataset_hash_changes_on_preprocessing_or_physics_change() -> None:
     assert compute_dataset_hash(cfg3) != h1
 
 
+def test_b1_negative_audit_gates_fail_as_expected(tmp_path) -> None:
+    """Negative regression tests for all 3 Astra Week 1.5 audit findings:
+    1) Unmet headroom over enhanced RGB tracker MUST set task_ready=False (and CLI exits non-zero).
+    2) 1-pixel tamper in a clip .npz without updating clip_hash MUST fail integrity & task_ready.
+    3) Removing clip_file links MUST fail integrity & task_ready (0 pairs checked cannot pass).
+    """
+    import subprocess
+    import sys
+
+    cfg = load_b1_config(CONFIG_PATH)
+    ds_dir = tmp_path / "b1_neg"
+    collect_split(cfg, "dev", out_dir=ds_dir, img_size=96, max_pairs=8, workers=1)
+
+    # 1) Impossibly high headroom requirement -> task_ready MUST be False & CLI exits non-zero
+    strict_cfg = copy.deepcopy(cfg)
+    strict_cfg["audit_gates"]["min_headroom_over_cheap_baseline"] = 0.50
+    rep_hr = audit_splits(strict_cfg, ["dev"], out_dir=ds_dir, verify_reverse_determinism=False)
+    assert rep_hr["splits"]["dev"]["gate_checks"]["headroom_over_strongest_cheap_ge_10pp"] is False
+    assert rep_hr["splits"]["dev"]["task_ready"] is False
+    assert rep_hr["all_splits_task_ready"] is False
+
+    import yaml
+
+    strict_cfg_path = tmp_path / "strict_b1.yaml"
+    strict_cfg_path.write_text(yaml.safe_dump(strict_cfg, sort_keys=False), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "scripts/gate_b1.py", "audit", "--config", str(strict_cfg_path), "--split", "dev", "--out-dir", str(ds_dir), "--skip-reverse-check"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0, "CLI audit MUST exit non-zero when task_ready is False!"
+
+    # 2) Tamper 1 pixel in one clip .npz without updating manifest clip_hash -> MUST fail!
+    manifest_path = ds_dir / "splits" / "dev" / "manifest.jsonl"
+    orig_manifest_text = manifest_path.read_text(encoding="utf-8")
+    rows = [json.loads(ln) for ln in orig_manifest_text.splitlines() if ln.strip()]
+    clip_path = ds_dir / "splits" / "dev" / rows[0]["clip_file"]
+    with np.load(clip_path) as arr:
+        orig_frames = arr["frames"].copy()
+        times_ms = arr["times_ms"].copy()
+    tampered = orig_frames.copy()
+    tampered[0, 0, 0, 0] = np.uint8((int(tampered[0, 0, 0, 0]) + 1) % 256)
+    np.savez(clip_path, frames=tampered, times_ms=times_ms)
+
+    rep_tamper = audit_splits(cfg, ["dev"], out_dir=ds_dir, verify_reverse_determinism=False)
+    assert rep_tamper["zero_leakage_passed"] is False
+    assert rep_tamper["splits"]["dev"]["clip_hash_mismatches"] == 1
+    assert rep_tamper["splits"]["dev"]["task_ready"] is False
+    # Restore clean clip
+    np.savez(clip_path, frames=orig_frames, times_ms=times_ms)
+
+    # 3) Strip all clip_file references -> MUST fail (0 pairs verified cannot be GO!)
+    stripped_lines = []
+    for r in rows:
+        r2 = dict(r)
+        r2["clip_file"] = ""
+        stripped_lines.append(json.dumps(r2))
+    manifest_path.write_text("\n".join(stripped_lines) + "\n", encoding="utf-8")
+
+    rep_missing = audit_splits(cfg, ["dev"], out_dir=ds_dir, verify_reverse_determinism=False)
+    assert rep_missing["zero_leakage_passed"] is False
+    assert rep_missing["splits"]["dev"]["rgb_pairs_checked"] == 0
+    assert rep_missing["splits"]["dev"]["task_ready"] is False
+
+    # Restore manifest, then verify 3 extra Astra Week 1.5 edge cases:
+    manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+
+    # 4) Skipping determinism check MUST report None (not True) and keep task_ready=False
+    rep_skip = audit_splits(cfg, ["dev"], out_dir=ds_dir, verify_reverse_determinism=False)
+    assert rep_skip["splits"]["dev"]["reverse_order_deterministic"] is None
+    assert rep_skip["splits"]["dev"]["gate_checks"]["reverse_order_deterministic"] is False
+    assert rep_skip["splits"]["dev"]["task_ready"] is False
+
+    # 5) Shifting clip times_ms by +100 ms MUST fail integrity & task_ready
+    np.savez(clip_path, frames=orig_frames, times_ms=times_ms + 100)
+    rep_shift = audit_splits(cfg, ["dev"], out_dir=ds_dir, verify_reverse_determinism=True)
+    assert rep_shift["zero_leakage_passed"] is False
+    assert rep_shift["splits"]["dev"]["clip_times_mismatches"] == 1
+    assert rep_shift["splits"]["dev"]["task_ready"] is False
+    np.savez(clip_path, frames=orig_frames, times_ms=times_ms)
+
+    # 6) Deleting one history from both manifest and labels (incomplete pair) MUST fail integrity!
+    labels_path = ds_dir / "splits" / "dev" / "labels.jsonl"
+    orig_labels = labels_path.read_text(encoding="utf-8").splitlines()
+    orig_man = orig_manifest_text.splitlines()
+    manifest_path.write_text("\n".join(orig_man[:-1]) + "\n", encoding="utf-8")
+    labels_path.write_text("\n".join(orig_labels[:-1]) + "\n", encoding="utf-8")
+    rep_inc = audit_splits(cfg, ["dev"], out_dir=ds_dir, verify_reverse_determinism=True)
+    assert rep_inc["zero_leakage_passed"] is False
+    assert rep_inc["splits"]["dev"]["incomplete_roots"] == 1
+    assert rep_inc["splits"]["dev"]["task_ready"] is False
+
+
 def test_b1_dev_mechanical_feasibility_meets_plan_gates(tmp_path) -> None:
-    """Verify full 64-pair dev split (physics-only fast check) passes Gate 0 mechanical thresholds."""
+    """Verify full 64-pair dev split (physics-only) passes physics_ready while task_ready stays False without RGB."""
     cfg = load_b1_config(CONFIG_PATH)
     collect_split(cfg, "dev", out_dir=tmp_path / "b1_mech", render=False, workers=1)
     report = audit_splits(cfg, ["dev"], out_dir=tmp_path / "b1_mech", verify_rgb_pairs=False)
@@ -100,4 +193,6 @@ def test_b1_dev_mechanical_feasibility_meets_plan_gates(tmp_path) -> None:
     assert all(d >= 0.80 for d in sr["no_history_bounds"]["disjoint_solvable_pairs_by_goal"])
     assert sr["both_goals_solvable_rate"] >= 0.80
     assert sr["no_history_bounds"]["overall_no_history_upper_bound"] <= 0.60
-    assert sr["task_ready"] is True
+    assert sr["physics_ready"] is True
+    # Without RGB clips verified, task_ready MUST remain False!
+    assert sr["task_ready"] is False

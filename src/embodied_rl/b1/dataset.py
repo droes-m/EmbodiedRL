@@ -435,6 +435,11 @@ def _segment_orange_block(frame: np.ndarray) -> tuple[float, float, float, float
     return cx, cy, math.cos(theta2), math.sin(theta2), float(xs.size) / float(h * w)
 
 
+def extract_rgb_frame_series(frames: np.ndarray) -> np.ndarray:
+    """Segment orange block on every frame -> `(T, 5)` array of `[cx, cy, cos2th, sin2th, area]`."""
+    return np.asarray([_segment_orange_block(frames[t]) for t in range(frames.shape[0])], dtype=np.float64)
+
+
 def extract_rgb_tracker_features(frames: np.ndarray) -> np.ndarray:
     """Extract pure-RGB kinematic features from an 8-frame history clip (zero simulator ground truth!).
 
@@ -442,21 +447,25 @@ def extract_rgb_tracker_features(frames: np.ndarray) -> np.ndarray:
       [cx_last, cy_last, vx_short, vy_short, vx_long, vy_long,
        ax_est, ay_est, cos2th_last, sin2th_last, d_cos2th, d_sin2th, omega_est, area_frac]
     """
-    t_len = frames.shape[0]
-    cx_l, cy_l, c2_l, s2_l, area_l = _segment_orange_block(frames[-1])
+    return _rgb_tracker_features_from_series(extract_rgb_frame_series(frames))
+
+
+def _rgb_tracker_features_from_series(series: np.ndarray) -> np.ndarray:
+    t_len = series.shape[0]
+    cx_l, cy_l, c2_l, s2_l, area_l = series[-1]
     if t_len == 1:
         return np.array(
             [cx_l, cy_l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, c2_l, s2_l, 0.0, 0.0, 0.0, area_l],
             dtype=np.float64,
         )
 
-    idx_prev = max(0, t_len - 2)  # -40 ms
-    idx_mid = max(0, t_len - 4)  # -120 ms
-    idx_old = 0  # -280 ms
+    idx_prev = max(0, t_len - 2)
+    idx_mid = max(0, t_len - 4)
+    idx_old = 0
 
-    cx_p, cy_p, c2_p, s2_p, _ = _segment_orange_block(frames[idx_prev])
-    cx_m, cy_m, c2_m, s2_m, _ = _segment_orange_block(frames[idx_mid])
-    cx_o, cy_o, _c2_o, _s2_o, _ = _segment_orange_block(frames[idx_old])
+    cx_p, cy_p, c2_p, s2_p, _ = series[idx_prev]
+    cx_m, cy_m, c2_m, s2_m, _ = series[idx_mid]
+    cx_o, cy_o, _c2_o, _s2_o, _ = series[idx_old]
 
     dt_short = max(1, (t_len - 1) - idx_prev)
     dt_long = max(1, (t_len - 1) - idx_old)
@@ -471,7 +480,6 @@ def extract_rgb_tracker_features(frames: np.ndarray) -> np.ndarray:
     ax_est = vx_short - vx_mid
     ay_est = vy_short - vy_mid
 
-    # Signed angle difference of principal axis (mod pi)
     ang_l = 0.5 * math.atan2(s2_l, c2_l)
     ang_m = 0.5 * math.atan2(s2_m, c2_m)
     d_ang = ((ang_l - ang_m + 0.5 * math.pi) % math.pi) - 0.5 * math.pi
@@ -496,6 +504,256 @@ def extract_rgb_tracker_features(frames: np.ndarray) -> np.ndarray:
         ],
         dtype=np.float64,
     )
+
+
+def _enhanced_rgb_features_from_series(
+    series: np.ndarray,
+    times_ms: np.ndarray,
+    *,
+    mirror_y: bool = False,
+) -> np.ndarray:
+    """Stronger pure-RGB kinematic feature vector with quadratic fit, angular extrapolation & interactions.
+
+    When `mirror_y=True`, mirrors vertical image coordinates & orientation across the table centerline
+    so upper and lower goals share exact physical symmetry (doubling effective training samples).
+    """
+    t_len = series.shape[0]
+    t_sec = (times_ms.astype(np.float64) - float(times_ms[-1])) / 1000.0  # ends at 0.0
+    xs = series[:, 0] - 0.5
+    ys = series[:, 1] - 0.5
+    c2 = series[:, 2].copy()
+    s2 = series[:, 3].copy()
+    area = float(series[-1, 4])
+
+    if mirror_y:
+        ys = -ys
+        s2 = -s2
+
+    if t_len >= 3 and np.ptp(t_sec) > 1e-9:
+        # Quadratic least-squares fit around t = 0: y(t) = y0 + vy*t + 0.5*ay*t^2
+        A = np.stack([np.ones(t_len), t_sec, 0.5 * t_sec * t_sec], axis=1)
+        px, *_ = np.linalg.lstsq(A, xs, rcond=None)
+        py, *_ = np.linalg.lstsq(A, ys, rcond=None)
+        x0, vx, ax = float(px[0]), float(px[1]), float(px[2])
+        y0, vy, ay = float(py[0]), float(py[1]), float(py[2])
+    elif t_len >= 2 and np.ptp(t_sec) > 1e-9:
+        dt_span = float(t_sec[-1] - t_sec[0])
+        x0, y0 = float(xs[-1]), float(ys[-1])
+        vx = float(xs[-1] - xs[0]) / dt_span
+        vy = float(ys[-1] - ys[0]) / dt_span
+        ax, ay = 0.0, 0.0
+    else:
+        x0, y0 = float(xs[-1]), float(ys[-1])
+        vx, vy, ax, ay = 0.0, 0.0, 0.0, 0.0
+
+    # Unwrap double-angle 2*theta across all frames to estimate angular velocity & extrapolated orientation
+    ang2 = np.unwrap(np.arctan2(s2, c2))
+    if t_len >= 2 and np.ptp(t_sec) > 1e-9:
+        A_lin = np.stack([np.ones(t_len), t_sec], axis=1)
+        pth, *_ = np.linalg.lstsq(A_lin, ang2, rcond=None)
+        ang2_0 = float(pth[0])
+        omega2 = float(pth[1])  # 2 * omega
+    else:
+        ang2_0 = float(ang2[-1])
+        omega2 = 0.0
+
+    omega = 0.5 * omega2
+    c2_0, s2_0 = math.cos(ang2_0), math.sin(ang2_0)
+    # Extrapolate orientation to typical contact window (+150 ms and +220 ms)
+    ang2_e1 = ang2_0 + omega2 * 0.15
+    ang2_e2 = ang2_0 + omega2 * 0.22
+    c2_e1, s2_e1 = math.cos(ang2_e1), math.sin(ang2_e1)
+    c2_e2, s2_e2 = math.cos(ang2_e2), math.sin(ang2_e2)
+
+    # Extrapolated y position at contact (+150 ms) using fitted kinematics
+    y_ext = y0 + vy * 0.15 + 0.5 * ay * (0.15**2)
+
+    return np.array(
+        [
+            x0,
+            y0,
+            vx,
+            vy,
+            ax,
+            ay,
+            y_ext,
+            c2_0,
+            s2_0,
+            omega,
+            c2_e1,
+            s2_e1,
+            c2_e2,
+            s2_e2,
+            area,
+            # Quadratic & physics interaction terms
+            y0 * y0,
+            vy * vy,
+            y0 * vy,
+            y0 * c2_0,
+            y0 * s2_0,
+            vy * c2_0,
+            vy * s2_0,
+            vy * c2_e1,
+            vy * s2_e1,
+            y_ext * c2_e1,
+            y_ext * s2_e1,
+            vy * ay,
+            y0 * omega,
+            vy * omega,
+            omega * omega,
+        ],
+        dtype=np.float64,
+    )
+
+
+def _evaluate_enhanced_rgb_ridge_baseline(
+    *,
+    series_by_hid: dict[str, tuple[np.ndarray, np.ndarray]],
+    labels_lat: list[dict[str, Any]],
+    offsets_mm: list[int],
+    n_goals: int,
+    n_folds: int = 5,
+) -> dict[str, Any]:
+    """Stronger pure-RGB Ridge baseline using quadratic fit, orientation extrapolation, interactions & goal symmetry."""
+    root_ids = sorted({r["root_id"] for r in labels_lat})
+    root_to_fold = {rid: idx % n_folds for idx, rid in enumerate(root_ids)}
+    offsets_arr = np.asarray(offsets_mm, dtype=np.float64)
+
+    all_success: list[float] = []
+    goal_success: list[list[float]] = [[] for _ in range(n_goals)]
+    pair_both_ok: dict[tuple[str, int], list[bool]] = {}
+
+    # Mirror-symmetry pooling across goals 0 (upper, +40mm) and 1 (lower, -40mm) when n_goals == 2
+    use_symmetry = n_goals == 2
+    rows_data: list[tuple[dict[str, Any], int, int, np.ndarray, float, np.ndarray, float]] = []
+    for rec in labels_lat:
+        hid = rec["history_id"]
+        if hid not in series_by_hid:
+            continue
+        series, times_ms = series_by_hid[hid]
+        fold = root_to_fold[rec["root_id"]]
+        for g_idx in range(n_goals):
+            mirror = use_symmetry and (g_idx == 1)
+            sign = -1.0 if mirror else 1.0
+            feat = _enhanced_rgb_features_from_series(series, times_ms, mirror_y=mirror)
+            succ_vec = np.asarray(rec["action_success"][g_idx], dtype=bool)
+            win_offsets = offsets_arr[succ_vec]
+            y_sym = float(sign * win_offsets.mean()) if win_offsets.size > 0 else float("nan")
+            rows_data.append((rec, g_idx, fold, feat, y_sym, succ_vec, sign))
+
+    if not rows_data:
+        return {"overall_success": None, "success_by_goal": [None] * n_goals, "both_directions_success": None, "n_evaluated": 0}
+
+    X_all = np.stack([r[3] for r in rows_data], axis=0)
+    y_all = np.asarray([r[4] for r in rows_data], dtype=np.float64)
+    folds_all = np.asarray([r[2] for r in rows_data], dtype=np.int64)
+    goals_all = np.asarray([r[1] for r in rows_data], dtype=np.int64)
+
+    for fold in range(n_folds):
+        if use_symmetry:
+            tr_mask = (folds_all != fold) & np.isfinite(y_all)
+            va_indices = np.nonzero(folds_all == fold)[0]
+            sub_groups = [(tr_mask, va_indices)]
+        else:
+            sub_groups = [
+                ((folds_all != fold) & (goals_all == g) & np.isfinite(y_all), np.nonzero((folds_all == fold) & (goals_all == g))[0])
+                for g in range(n_goals)
+            ]
+
+        for tr_mask, va_idx in sub_groups:
+            if int(tr_mask.sum()) < 8 or va_idx.size == 0:
+                continue
+            Xtr_raw = X_all[tr_mask]
+            ytr = y_all[tr_mask]
+            mu = Xtr_raw.mean(axis=0)
+            sd = np.maximum(Xtr_raw.std(axis=0), 1e-6)
+            Xtr = np.hstack([(Xtr_raw - mu) / sd, np.ones((Xtr_raw.shape[0], 1))])
+            Xva = np.hstack([(X_all[va_idx] - mu) / sd, np.ones((va_idx.size, 1))])
+
+            # Select Ridge alpha strictly inside training fold via leave-one-out GCV-like inner split
+            best_w = None
+            best_mse = float("inf")
+            n_tr = Xtr.shape[0]
+            inner_val = max(4, n_tr // 5)
+            X_in_tr, y_in_tr = Xtr[:-inner_val], ytr[:-inner_val]
+            X_in_va, y_in_va = Xtr[-inner_val:], ytr[-inner_val:]
+            eye = np.eye(Xtr.shape[1])
+            eye[-1, -1] = 0.0
+            for alpha in (0.1, 1.0, 5.0, 20.0):
+                w_cand = np.linalg.solve(X_in_tr.T @ X_in_tr + alpha * eye, X_in_tr.T @ y_in_tr)
+                mse = float(np.mean((X_in_va @ w_cand - y_in_va) ** 2))
+                if mse < best_mse:
+                    best_mse = mse
+                    best_alpha = alpha
+            best_w = np.linalg.solve(Xtr.T @ Xtr + best_alpha * eye, Xtr.T @ ytr)
+            preds = Xva @ best_w
+
+            for local_i, global_i in enumerate(va_idx):
+                rec, g_idx, _f, _feat, _y, succ_vec, sign = rows_data[int(global_i)]
+                pred_off = float(sign * preds[local_i])
+                chosen_a = int(np.argmin(np.abs(offsets_arr - pred_off)))
+                ok = bool(succ_vec[chosen_a])
+                all_success.append(1.0 if ok else 0.0)
+                goal_success[g_idx].append(1.0 if ok else 0.0)
+                pair_both_ok.setdefault((rec["root_id"], g_idx), []).append(ok)
+
+    n_both = sum(1 for vals in pair_both_ok.values() if len(vals) == 2 and all(vals))
+    n_pairs_total = sum(1 for vals in pair_both_ok.values() if len(vals) == 2)
+    return {
+        "overall_success": round(float(np.mean(all_success)), 4) if all_success else None,
+        "success_by_goal": [round(float(np.mean(gs)), 4) if gs else None for gs in goal_success],
+        "both_directions_success": round(n_both / max(n_pairs_total, 1), 4) if n_pairs_total else None,
+        "n_evaluated": len(all_success),
+    }
+
+
+def _evaluate_direction_shortcuts(
+    *,
+    series_by_hid: dict[str, tuple[np.ndarray, np.ndarray]],
+    labels_lat: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate single-frame vertical-position shortcut for EVERY frame t, plus temporal RGB direction accuracy."""
+    cys_list: list[np.ndarray] = []
+    y_up_list: list[bool] = []
+    times_ref: list[int] | None = None
+
+    for rec in labels_lat:
+        hid = rec["history_id"]
+        if hid not in series_by_hid:
+            continue
+        series, times_ms = series_by_hid[hid]
+        if times_ref is None:
+            times_ref = [int(t) for t in times_ms.tolist()]
+        cys_list.append(series[:, 1])  # image row in [0, 1]
+        y_up_list.append(bool(rec["obs_labels"]["moving_up"]))
+
+    if not cys_list or times_ref is None:
+        return {
+            "single_frame_direction_acc_by_ms": {},
+            "best_single_frame_direction_acc": None,
+            "temporal_rgb_direction_acc": None,
+        }
+
+    cys = np.stack(cys_list, axis=0)  # (N, T)
+    y_up = np.asarray(y_up_list, dtype=bool)
+    by_ms: dict[str, float] = {}
+    best_acc = 0.0
+    for t_idx, t_ms in enumerate(times_ref):
+        # Pure single-frame rule without training: block below image center (cy > 0.5) -> moving upward
+        acc_pos = float(np.mean((cys[:, t_idx] > 0.5) == y_up))
+        acc = max(acc_pos, 1.0 - acc_pos)
+        by_ms[str(t_ms)] = round(acc, 4)
+        if acc > best_acc:
+            best_acc = acc
+
+    # Temporal RGB direction accuracy: block moved upward iff image row decreased from frame 0 to frame -1
+    pred_up_temp = cys[:, -1] < cys[:, 0]
+    temp_acc = float(np.mean(pred_up_temp == y_up))
+    return {
+        "single_frame_direction_acc_by_ms": by_ms,
+        "best_single_frame_direction_acc": round(best_acc, 4),
+        "temporal_rgb_direction_acc": round(temp_acc, 4),
+    }
 
 
 def _evaluate_rgb_ridge_baseline(
@@ -694,28 +952,53 @@ def audit_splits(
 
             manifest_by_root.setdefault(rid, []).append(row)
 
-        # 2) Separate clip files audit: zero labels inside .npz, byte-identical t=0 across pairs, + RGB tracker features
+        # 2) Separate clip files audit: zero labels inside .npz, exact times_ms, recomputed SHA-256 hash, byte-identical t=0
         rgb_pairs_checked = 0
         rgb_t0_mismatches = 0
         rgb_full_identical = 0
+        clip_hash_mismatches = 0
+        clip_times_mismatches = 0
+        missing_rgb_clips = 0
+        incomplete_roots = 0
         clip_forbidden_keys: list[str] = []
         feats_by_hid: dict[str, np.ndarray] = {}
+        series_by_hid: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        expected_times_ms = np.asarray([int(t) for t in cfg["video"]["history_times_ms"]], dtype=np.int32)
+        expected_pairs = len(manifest_by_root)
 
         for rid, rows in manifest_by_root.items():
+            if len(rows) != 2:
+                incomplete_roots += 1
             pair_frames: list[np.ndarray] = []
             for row in rows:
                 cf = row.get("clip_file")
                 if not cf:
+                    if verify_rgb_pairs:
+                        missing_rgb_clips += 1
                     continue
                 clip_path = split_dir / cf
+                if not clip_path.exists():
+                    if verify_rgb_pairs:
+                        missing_rgb_clips += 1
+                    continue
                 with np.load(clip_path) as arr:
                     keys = set(arr.files)
                     extra = keys - {"frames", "times_ms"}
                     if extra:
                         clip_forbidden_keys.append(f"{row['history_id']}:{sorted(extra)}")
                     frames = arr["frames"]
+                    times_ms = arr["times_ms"]
+                # Verify clip timestamps match config exactly (catches shifted/misaligned clips!)
+                if times_ms.shape != expected_times_ms.shape or not np.array_equal(times_ms.astype(np.int32), expected_times_ms):
+                    clip_times_mismatches += 1
+                # Recompute actual clip hash on loaded RGB bytes (catches 1-pixel tampering!)
+                actual_hash = _clip_sha256(frames)
+                if actual_hash != row.get("clip_hash"):
+                    clip_hash_mismatches += 1
                 if row["pair_kind"] == "lateral":
-                    feats_by_hid[row["history_id"]] = extract_rgb_tracker_features(frames)
+                    ser = extract_rgb_frame_series(frames)
+                    series_by_hid[row["history_id"]] = (ser, times_ms)
+                    feats_by_hid[row["history_id"]] = _rgb_tracker_features_from_series(ser)
                 if verify_rgb_pairs:
                     pair_frames.append(frames)
             if verify_rgb_pairs and len(pair_frames) == 2:
@@ -725,8 +1008,20 @@ def audit_splits(
                 if np.array_equal(pair_frames[0], pair_frames[1]):
                     rgb_full_identical += 1
 
+        if incomplete_roots > 0:
+            leakage_errors.append(f"{split_name}: {incomplete_roots} root(s) do not have exactly 2 paired histories")
         if clip_forbidden_keys:
             leakage_errors.append(f"{split_name}: forbidden label keys in .npz clips: {clip_forbidden_keys[:3]}")
+        if clip_times_mismatches > 0:
+            leakage_errors.append(f"{split_name}: {clip_times_mismatches} clips have mismatched times_ms vs config")
+        if clip_hash_mismatches > 0:
+            leakage_errors.append(f"{split_name}: {clip_hash_mismatches} clips failed recomputed SHA-256 hash verification")
+        if verify_rgb_pairs and missing_rgb_clips > 0:
+            leakage_errors.append(f"{split_name}: {missing_rgb_clips} manifest rows missing RGB clip files")
+        if verify_rgb_pairs and (rgb_pairs_checked != expected_pairs or rgb_pairs_checked == 0):
+            leakage_errors.append(
+                f"{split_name}: verified only {rgb_pairs_checked}/{expected_pairs} RGB pairs (expected all pairs present)"
+            )
         if rgb_t0_mismatches > 0:
             leakage_errors.append(f"{split_name}: {rgb_t0_mismatches} pairs failed byte-identical t=0 RGB check")
         if rgb_full_identical > 0:
@@ -759,7 +1054,7 @@ def audit_splits(
         both_goals_disjoint_rate = both_goals_disjoint_action / max(len(labels_lat), 1)
         bounds = compute_analytical_no_history_bound(labels_lat, n_goals=n_goals)
 
-        # 4) Cheap baselines (Control 1: fixed offset no-image; Control 2: classical pure-RGB Ridge tracker)
+        # 4) Cheap baselines & single-frame shortcut controls
         fixed_res = _evaluate_no_image_fixed_baseline(labels_lat, n_goals=n_goals)
         rgb_res = (
             _evaluate_rgb_ridge_baseline(
@@ -771,10 +1066,22 @@ def audit_splits(
             if feats_by_hid
             else None
         )
+        enh_rgb_res = (
+            _evaluate_enhanced_rgb_ridge_baseline(
+                series_by_hid=series_by_hid,
+                labels_lat=labels_lat,
+                offsets_mm=offsets_mm,
+                n_goals=n_goals,
+            )
+            if series_by_hid
+            else None
+        )
+        dir_shortcuts = _evaluate_direction_shortcuts(series_by_hid=series_by_hid, labels_lat=labels_lat)
 
-        # 5) Reverse action-order determinism check on first 2 lateral histories
-        reverse_det_ok = True
+        # 5) Reverse action-order determinism check on first 2 lateral histories (never silently True if skipped!)
+        reverse_det_ok: bool | None = None
         if verify_reverse_determinism and labels_lat:
+            reverse_det_ok = True
             for sample_rec in labels_lat[:2]:
                 st = DecisionState(**sample_rec["hidden_state"])
                 with InterceptSim(shapes[st.shape_name], goals=goals, enable_renderer=False) as sim:
@@ -789,39 +1096,66 @@ def audit_splits(
                             )
                             break
 
-        # 6) Check Section 4 Gate 0 ("Taak gereed") thresholds
+        # 6) Check ALL Gate 0 ("Taak gereed") thresholds — no check may be skipped for task_ready=True!
         gates = cfg.get("audit_gates", {})
         min_oracle = float(gates.get("min_oracle_success", 0.90))
         min_disjoint = float(gates.get("min_disjoint_direction_pairs", 0.80))
         min_both_goals = float(gates.get("min_both_goals_solvable_histories", 0.80))
+        max_single_frame_dir = float(gates.get("max_single_frame_direction_acc", 0.80))
+        min_temporal_rgb_dir = float(gates.get("min_temporal_rgb_direction_acc", 0.95))
         min_headroom = float(gates.get("min_headroom_over_cheap_baseline", 0.10))
 
         cheap_scores = [s for s in [fixed_res["overall_success"], bounds["overall_no_history_upper_bound"]] if s is not None]
         if rgb_res and rgb_res["overall_success"] is not None:
             cheap_scores.append(rgb_res["overall_success"])
+        if enh_rgb_res and enh_rgb_res["overall_success"] is not None:
+            cheap_scores.append(enh_rgb_res["overall_success"])
         best_cheap_no_img = max(
             [s for s in [fixed_res["overall_success"], bounds["overall_no_history_upper_bound"]] if s is not None],
             default=0.0,
         )
         best_cheap_all = max(cheap_scores, default=0.0)
         headroom_over_no_img = oracle_rate - best_cheap_no_img
-        headroom_over_rgb = (
-            (oracle_rate - rgb_res["overall_success"])
-            if (rgb_res and rgb_res["overall_success"] is not None)
-            else None
+        headroom_over_strongest_cheap = oracle_rate - best_cheap_all
+
+        best_sf_dir = dir_shortcuts["best_single_frame_direction_acc"]
+        temp_rgb_dir = dir_shortcuts["temporal_rgb_direction_acc"]
+        rgb_complete = bool(
+            verify_rgb_pairs
+            and expected_pairs > 0
+            and incomplete_roots == 0
+            and rgb_pairs_checked == expected_pairs
+            and missing_rgb_clips == 0
+            and clip_hash_mismatches == 0
+            and clip_times_mismatches == 0
+            and rgb_t0_mismatches == 0
+            and rgb_full_identical == 0
+            and not clip_forbidden_keys
         )
 
         gate_checks = {
             "oracle_ge_90pct": oracle_rate >= min_oracle,
             "disjoint_direction_pairs_ge_80pct": all(d >= min_disjoint for d in bounds["disjoint_solvable_pairs_by_goal"]),
             "both_goals_solvable_ge_80pct": both_goals_rate >= min_both_goals,
+            "best_single_frame_dir_le_80pct": (best_sf_dir is not None and best_sf_dir <= max_single_frame_dir),
+            "temporal_rgb_dir_ge_95pct": (temp_rgb_dir is not None and temp_rgb_dir >= min_temporal_rgb_dir),
             "headroom_over_no_history_ge_10pp": headroom_over_no_img >= min_headroom,
-            "headroom_over_rgb_tracker_ge_10pp": (
-                (headroom_over_rgb >= min_headroom) if headroom_over_rgb is not None else None
+            "headroom_over_strongest_cheap_ge_10pp": (
+                rgb_complete and enh_rgb_res is not None and enh_rgb_res["overall_success"] is not None
+                and headroom_over_strongest_cheap >= min_headroom
             ),
-            "reverse_order_deterministic": reverse_det_ok,
-            "zero_rgb_t0_mismatches": rgb_t0_mismatches == 0,
+            "reverse_order_deterministic": reverse_det_ok is True,
+            "rgb_integrity_complete": rgb_complete,
         }
+
+        physics_ready = bool(
+            gate_checks["oracle_ge_90pct"]
+            and gate_checks["disjoint_direction_pairs_ge_80pct"]
+            and gate_checks["both_goals_solvable_ge_80pct"]
+            and gate_checks["headroom_over_no_history_ge_10pp"]
+            and gate_checks["reverse_order_deterministic"]
+        )
+        task_ready = bool(all(gate_checks.values()) and len(leakage_errors) == 0)
 
         split_reports[split_name] = {
             "n_histories_total": len(labels),
@@ -832,31 +1166,34 @@ def audit_splits(
             "both_goals_solvable_rate": round(both_goals_rate, 4),
             "both_goals_disjoint_action_rate": round(both_goals_disjoint_rate, 4),
             "no_history_bounds": bounds,
+            "direction_shortcuts": dir_shortcuts,
             "baseline_no_image_fixed": fixed_res,
             "baseline_rgb_ridge_tracker": rgb_res,
+            "baseline_enhanced_rgb_ridge": enh_rgb_res,
             "headroom_over_no_history_pp": round(100.0 * headroom_over_no_img, 2),
-            "headroom_over_rgb_tracker_pp": round(100.0 * headroom_over_rgb, 2) if headroom_over_rgb is not None else None,
+            "headroom_over_strongest_cheap_pp": round(100.0 * headroom_over_strongest_cheap, 2),
             "best_cheap_baseline_overall": round(best_cheap_all, 4),
             "rgb_pairs_checked": rgb_pairs_checked,
+            "rgb_pairs_expected": expected_pairs,
+            "missing_rgb_clips": missing_rgb_clips,
+            "incomplete_roots": incomplete_roots,
+            "clip_hash_mismatches": clip_hash_mismatches,
+            "clip_times_mismatches": clip_times_mismatches,
             "rgb_t0_mismatches": rgb_t0_mismatches,
             "reverse_order_deterministic": reverse_det_ok,
             "gate_checks": gate_checks,
-            "task_ready": bool(
-                gate_checks["oracle_ge_90pct"]
-                and gate_checks["disjoint_direction_pairs_ge_80pct"]
-                and gate_checks["both_goals_solvable_ge_80pct"]
-                and gate_checks["headroom_over_no_history_ge_10pp"]
-                and gate_checks["reverse_order_deterministic"]
-                and gate_checks["zero_rgb_t0_mismatches"]
-            ),
+            "physics_ready": physics_ready,
+            "task_ready": task_ready,
         }
 
     report = {
         "dataset_dir": str(ds_dir),
         "dataset_hash": compute_dataset_hash(cfg),
         "splits_audited": split_names,
+        "cross_split_checked": len(split_names) >= 2,
         "leakage_errors": leakage_errors,
         "zero_leakage_passed": len(leakage_errors) == 0,
+        "all_splits_task_ready": bool(split_reports) and all(sr["task_ready"] for sr in split_reports.values()),
         "splits": split_reports,
     }
     tag = "_".join(split_names)
