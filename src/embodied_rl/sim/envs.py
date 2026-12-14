@@ -457,6 +457,7 @@ def _build_arm3d_xml(
     if include_socket:
         socket_xml = f"""
             <body name="socket" mocap="true" pos="0.38 0.0 0.0">
+              <camera name="socket_closeup" pos="0.14 -0.14 0.17" xyaxes="0.707 0.707 0.0 -0.45 0.45 0.77" fovy="44"/>
               <geom name="sock_base" type="box" pos="0 0 0.005" size="{wall_span:.4f} {wall_span:.4f} 0.005"
                     rgba="0.28 0.34 0.44 1" friction="{socket_friction:.3f} 0.005 0.0001" contype="1" conaffinity="1"/>
               <geom name="sock_px" type="box" pos="{wall_offset:.4f} 0 {wall_h*0.5:.4f}" size="{wall_t*0.5:.4f} {wall_span:.4f} {wall_h*0.5:.4f}"
@@ -474,6 +475,7 @@ def _build_arm3d_xml(
     if not include_socket:
         target_xml = """
             <body name="target_marker" mocap="true" pos="0.38 0.0 0.25">
+              <camera name="socket_closeup" pos="0.16 -0.16 0.14" xyaxes="0.707 0.707 0.0 -0.35 0.35 0.87" fovy="48"/>
               <geom name="target_sphere" type="sphere" size="0.032" rgba="0.22 0.88 0.48 0.55" contype="0" conaffinity="0"/>
             </body>
         """
@@ -510,6 +512,7 @@ def _build_arm3d_xml(
                     rgba="0.18 0.80 0.92 1" contype="0" conaffinity="0"/>
               <body name="wrist" pos="{l2:.4f} 0 0" gravcomp="1">
                 <joint name="j4" type="hinge" axis="0 1 0" limited="true" range="-2.7 2.7" damping="{damping*0.6:.3f}" armature="0.02"/>
+                <camera name="wrist_cam" pos="0.07 -0.06 0.03" xyaxes="0.65 0.76 0.0 -0.58 0.49 0.65" fovy="58"/>
                 <site name="wrist_sensor" pos="0 0 0" size="0.015"/>
                 <geom name="wrist_hub" type="sphere" size="0.024" mass="0.12" rgba="0.85 0.88 0.95 1" contype="0" conaffinity="0"/>
                 <geom name="peg_geom" type="cylinder" pos="0 0 {-0.015 - peg_len * 0.5:.4f}" size="{peg_r:.4f} {peg_len * 0.5:.4f}" mass="0.15"
