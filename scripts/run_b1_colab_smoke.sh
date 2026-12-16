@@ -49,6 +49,10 @@ if ! command -v "$COLAB_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
+# shellcheck source=scripts/_check_colab_account.sh
+source "$REPO_ROOT/scripts/_check_colab_account.sh"
+_load_and_verify_colab_account "$REPO_ROOT" "$COLAB_BIN"
+
 mkdir -p "$OUT_DIR"
 LOG_FILE="$OUT_DIR/colab_b1_smoke.log"
 TARBALL="/tmp/embodied_rl_b1_src_${SESSION}_$$.tar.gz"

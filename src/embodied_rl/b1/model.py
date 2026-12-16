@@ -40,7 +40,7 @@ def format_offset_phrase(offset_mm: int) -> str:
 
 
 def format_cm_offset_phrase(offset_mm: int) -> str:
-    """Format signed millimeter offset into centimetres with unseen wording (Experiment A: semantic transfer)."""
+    """Format signed millimeter offset into centimetres with unseen wording (Experiment A3: combined semantic transfer)."""
     v = int(offset_mm)
     if v == 0:
         return "zero centimetres sideways (stay centred)"
@@ -50,6 +50,25 @@ def format_cm_offset_phrase(offset_mm: int) -> str:
     if v > 0:
         return f"{cm_str} {unit} towards the top"
     return f"{cm_str} {unit} towards the bottom"
+
+
+def format_cm_unit_only_phrase(offset_mm: int) -> str:
+    """Format signed offset in cm keeping the exact training directional wording (Experiment A2: isolated unit transfer)."""
+    v = int(offset_mm)
+    if v == 0:
+        return "0 cm (keep centered)"
+    cm = abs(v) / 10.0
+    cm_str = f"{cm:.1f}".rstrip("0").rstrip(".")
+    if v > 0:
+        return f"{cm_str} cm upward"
+    return f"{cm_str} cm downward"
+
+
+def build_ordered_action_code_map(cfg: dict[str, Any]) -> dict[int, str]:
+    """Deterministic spatially ordered bijection from the 49 offsets (-144..+144 mm) to `K00..K48` (`b1.1_ordered`)."""
+    ac = cfg["actions"]
+    offsets = list(range(int(ac["min_offset_mm"]), int(ac["max_offset_mm"]) + 1, int(ac["step_mm"])))
+    return {int(off): f"K{idx:02d}" for idx, off in enumerate(offsets)}
 
 
 def build_arbitrary_action_code_map(cfg: dict[str, Any]) -> dict[int, str]:
@@ -71,7 +90,7 @@ def format_action_question(
     template_idx: int = 0,
     prompt_mode: str | None = None,
 ) -> str:
-    """Format one binary action-outcome question (`train`, `paraphrase`, `semantic_transfer`, or `arbitrary_code`)."""
+    """Format one binary action-outcome question (`train`, `paraphrase`, `unit_only`, `semantic_transfer`, `ordered_code`, or `arbitrary_code`)."""
     prompts_cfg = cfg["prompts"]
     mode = prompt_mode if prompt_mode is not None else ("paraphrase" if paraphrase_test else "train")
     if mode == "train":
@@ -81,6 +100,13 @@ def format_action_question(
             raise ValueError(f"Unknown goal_name '{goal_name}'; expected one of {list(zones.keys())}")
         tmpl = str(templates[template_idx % len(templates)])
         return tmpl.format(offset_phrase=format_offset_phrase(offset_mm), zone_phrase=str(zones[goal_name]))
+    if mode == "unit_only":
+        templates = prompts_cfg["action_train"]
+        zones = prompts_cfg["zone_phrases_train"]
+        if goal_name not in zones:
+            raise ValueError(f"Unknown goal_name '{goal_name}'; expected one of {list(zones.keys())}")
+        tmpl = str(templates[template_idx % len(templates)])
+        return tmpl.format(offset_phrase=format_cm_unit_only_phrase(offset_mm), zone_phrase=str(zones[goal_name]))
     if mode == "paraphrase":
         templates = prompts_cfg["action_paraphrase_test"]
         zones = prompts_cfg["zone_phrases_test"]
@@ -95,13 +121,13 @@ def format_action_question(
             raise ValueError(f"Unknown goal_name '{goal_name}'; expected one of {list(zones.keys())}")
         tmpl = str(templates[template_idx % len(templates)])
         return tmpl.format(cm_phrase=format_cm_offset_phrase(offset_mm), zone_phrase=str(zones[goal_name]))
-    if mode == "arbitrary_code":
-        code_map = build_arbitrary_action_code_map(cfg)
+    if mode in ("arbitrary_code", "ordered_code"):
+        code_map = build_ordered_action_code_map(cfg) if mode == "ordered_code" else build_arbitrary_action_code_map(cfg)
         target_map = prompts_cfg.get("arbitrary_target_codes", {"upper": "Z1", "lower": "Z2"})
         if int(offset_mm) not in code_map:
-            raise ValueError(f"Offset {offset_mm} mm missing from arbitrary action code map")
+            raise ValueError(f"Offset {offset_mm} mm missing from {mode} action code map")
         if goal_name not in target_map:
-            raise ValueError(f"Unknown goal_name '{goal_name}' for arbitrary target codes")
+            raise ValueError(f"Unknown goal_name '{goal_name}' for {mode} target codes")
         tmpl = str(prompts_cfg.get("arbitrary_code_template", "Execute action {action_code} for target {target_code}. Will the action succeed?"))
         return tmpl.format(action_code=code_map[int(offset_mm)], target_code=str(target_map[goal_name]))
     raise ValueError(f"Unsupported prompt_mode '{mode}'")
@@ -117,7 +143,7 @@ def format_observation_question(
     mode = prompt_mode if prompt_mode is not None else ("semantic_transfer" if semantic_transfer else "train")
     if mode == "semantic_transfer":
         key = "semantic_transfer_observation"
-    elif mode == "arbitrary_code":
+    elif mode in ("arbitrary_code", "ordered_code"):
         key = "arbitrary_observation_codes"
     else:
         key = "observation"
@@ -365,12 +391,15 @@ class GateB1QwenModel:
         device: str | None = None,
         llm_override: Any = None,
         tokenizer_override: Any = None,
+        projector_init_seed: int | None = None,
     ) -> GateB1QwenModel:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        if variant not in ("b1.1", "b1.1_code", "b1.2"):
-            raise ValueError(f"Supported Gate B1 variants are 'b1.1', 'b1.1_code', or 'b1.2', got '{variant}'")
+        if variant not in ("b1.1", "b1.1_code", "b1.1_ordered", "b1.2"):
+            raise ValueError(
+                f"Supported Gate B1 variants are 'b1.1', 'b1.1_code', 'b1.1_ordered', or 'b1.2', got '{variant}'"
+            )
 
         dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
         dtype = torch.bfloat16 if dev == "cuda" else torch.float32
@@ -424,14 +453,29 @@ class GateB1QwenModel:
 
         n_time = int(cfg["video"]["history_frames"]) // 2
         pool_grid = int(vcfg["spatial_pool_grid"])
-        projector = build_visual_projector(
-            d_vis=d_vis,
-            hidden_size=hidden_size,
-            mid_dim=int(mcfg.get("projector_mid_dim", 512)),
-            n_time=n_time,
-            pool_grid=pool_grid,
-            target_rms=target_rms,
-        ).to(dev)
+        if projector_init_seed is not None:
+            fork_devices = [torch.cuda.current_device()] if dev == "cuda" and torch.cuda.is_available() else []
+            with torch.random.fork_rng(devices=fork_devices):
+                torch.manual_seed(int(projector_init_seed))
+                if fork_devices:
+                    torch.cuda.manual_seed_all(int(projector_init_seed))
+                projector = build_visual_projector(
+                    d_vis=d_vis,
+                    hidden_size=hidden_size,
+                    mid_dim=int(mcfg.get("projector_mid_dim", 512)),
+                    n_time=n_time,
+                    pool_grid=pool_grid,
+                    target_rms=target_rms,
+                ).to(dev)
+        else:
+            projector = build_visual_projector(
+                d_vis=d_vis,
+                hidden_size=hidden_size,
+                mid_dim=int(mcfg.get("projector_mid_dim", 512)),
+                n_time=n_time,
+                pool_grid=pool_grid,
+                target_rms=target_rms,
+            ).to(dev)
 
         sample_q = format_observation_question(cfg, "direction")
         yes_id, no_id = resolve_yes_no_token_ids(
@@ -492,12 +536,60 @@ class GateB1QwenModel:
         self.projector.eval()
         self.llm.eval()
 
+    def _project_visual_features(self, vis_feats, emb_dtype):
+        """Shared FP32 projector forward + single cast to LLM embedding dtype (100% identical cached vs uncached)."""
+        import torch
+
+        no_autocast = (
+            torch.amp.autocast(device_type="cuda", enabled=False) if self.device == "cuda" else nullcontext()
+        )
+        with no_autocast:
+            vis_fp32 = self.projector(vis_feats.to(device=self.device, dtype=torch.float32))
+        return vis_fp32.to(dtype=emb_dtype)
+
     def _embed_tokens(self, token_ids: list[int]):
         import torch
 
         emb_layer = self.llm.get_input_embeddings()
         ids_t = torch.tensor(token_ids, dtype=torch.long, device=self.device)
         return emb_layer(ids_t)  # (L, H)
+
+    def _resolve_backbone_and_lm_head(self):
+        """Return `(backbone, lm_head)` for both plain CausalLM (`B1.1`) and PEFT `PeftModel` (`B1.2`)."""
+        causal_lm = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
+        backbone = getattr(causal_lm, "model", None)
+        if backbone is None:
+            backbone = getattr(causal_lm, "transformer", None)
+        lm_head = (
+            causal_lm.get_output_embeddings()
+            if hasattr(causal_lm, "get_output_embeddings")
+            else getattr(causal_lm, "lm_head", None)
+        )
+        return backbone, lm_head
+
+    def _project_yes_no_fp32(self, last_hidden_states):
+        """Compute exact FP32 `logit_yes - logit_no` directly from post-norm hidden states using frozen `lm_head`.
+
+        Eliminates BF16 0.0625 quantization in the full-vocabulary LM head while keeping 100% identical pretrained
+        `Yes`/`No` weights, full gradient flow to projector/LoRA, and lower VRAM (no `[B, L, V]` logits tensor).
+        """
+        import torch
+
+        _backbone, lm_head = self._resolve_backbone_and_lm_head()
+        if lm_head is None or not hasattr(lm_head, "weight"):
+            raise RuntimeError("Could not resolve pretrained lm_head weights for FP32 Yes/No projection.")
+        no_autocast = (
+            torch.amp.autocast(device_type="cuda", enabled=False) if self.device == "cuda" else nullcontext()
+        )
+        with no_autocast:
+            h_f32 = last_hidden_states.float()
+            w_yes = lm_head.weight[self.yes_token_id].float()
+            w_no = lm_head.weight[self.no_token_id].float()
+            scores = torch.matmul(h_f32, w_yes - w_no)
+            bias = getattr(lm_head, "bias", None)
+            if bias is not None:
+                scores = scores + (bias[self.yes_token_id].float() - bias[self.no_token_id].float())
+        return scores
 
     def score_binary(
         self,
@@ -521,7 +613,7 @@ class GateB1QwenModel:
         hidden_size = int(self.llm.config.hidden_size)
 
         if include_vision:
-            vis_emb = self.projector(vis_feats.to(self.device)).to(emb_dtype)  # (B, N_vis, H)
+            vis_emb = self._project_visual_features(vis_feats, emb_dtype)  # (B, N_vis, H)
             n_vis = vis_emb.shape[1]
         else:
             vis_emb = None
@@ -560,6 +652,20 @@ class GateB1QwenModel:
         autocast_ctx = (
             torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if self.device == "cuda" else nullcontext()
         )
+        batch_idx = torch.arange(b_size, device=self.device)
+        last_pos = torch.tensor([l - 1 for l in lengths], dtype=torch.long, device=self.device)
+        backbone, lm_head = self._resolve_backbone_and_lm_head()
+        if backbone is not None and lm_head is not None and hasattr(lm_head, "weight"):
+            with autocast_ctx:
+                out = backbone(
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=False,
+                )
+                last_h = out.last_hidden_state[batch_idx, last_pos]  # (B, H)
+            return self._project_yes_no_fp32(last_h)
+
         with autocast_ctx:
             out = self.llm(
                 inputs_embeds=inputs_embeds,
@@ -568,9 +674,6 @@ class GateB1QwenModel:
                 use_cache=False,
             )
             logits = out.logits  # (B, max_l, V)
-
-        batch_idx = torch.arange(b_size, device=self.device)
-        last_pos = torch.tensor([l - 1 for l in lengths], dtype=torch.long, device=self.device)
         last_logits = logits[batch_idx, last_pos]  # (B, V)
         scores = last_logits[:, self.yes_token_id].float() - last_logits[:, self.no_token_id].float()
         return scores
@@ -610,58 +713,75 @@ class GateB1QwenModel:
         autocast_ctx = (
             torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if self.device == "cuda" else nullcontext()
         )
+        backbone, lm_head = self._resolve_backbone_and_lm_head()
+        use_fp32_hidden_head = backbone is not None and lm_head is not None and hasattr(lm_head, "weight")
         all_scores: list[torch.Tensor] = []
-        with torch.inference_mode(), autocast_ctx:
+        with torch.inference_mode():
             vf = vis_feat_single.unsqueeze(0) if vis_feat_single.ndim == 4 else vis_feat_single
-            vis_emb = self.projector(vf.to(self.device)).to(emb_dtype)  # (1, N_vis, H)
-            if shared_prefix_ids:
-                pref_emb = self._embed_tokens(shared_prefix_ids).unsqueeze(0)
-                prefix_full = torch.cat([pref_emb, vis_emb], dim=1)  # (1, L_pref, H)
-            else:
-                prefix_full = vis_emb
+            # Run projector explicitly in FP32 OUTSIDE autocast_ctx so cached & uncached embeddings are bit-identical!
+            vis_emb = self._project_visual_features(vf, emb_dtype)  # (1, N_vis, H)
+            with autocast_ctx:
+                if shared_prefix_ids:
+                    pref_emb = self._embed_tokens(shared_prefix_ids).unsqueeze(0)
+                    prefix_full = torch.cat([pref_emb, vis_emb], dim=1)  # (1, L_pref, H)
+                else:
+                    prefix_full = vis_emb
 
-            l_pref = int(prefix_full.shape[1])
-            pref_mask = torch.ones((1, l_pref), dtype=torch.long, device=self.device)
-            pref_pos = torch.arange(l_pref, dtype=torch.long, device=self.device).unsqueeze(0)
-            pref_out = self.llm(
-                inputs_embeds=prefix_full,
-                attention_mask=pref_mask,
-                position_ids=pref_pos,
-                use_cache=True,
-            )
-            base_kv = pref_out.past_key_values
-
-            for s in range(0, len(parsed), candidate_batch_size):
-                chunk = parsed[s : s + candidate_batch_size]
-                bs = len(chunk)
-                suff_embs = [self._embed_tokens(s_ids) for _p, s_ids in chunk]
-                suff_lens = [int(e.shape[0]) for e in suff_embs]
-                max_s = max(suff_lens)
-
-                suff_in = torch.zeros((bs, max_s, hidden_size), dtype=emb_dtype, device=self.device)
-                attn_mask = torch.zeros((bs, l_pref + max_s), dtype=torch.long, device=self.device)
-                attn_mask[:, :l_pref] = 1
-                pos_ids = torch.zeros((bs, max_s), dtype=torch.long, device=self.device)
-                for bi, (se, sl) in enumerate(zip(suff_embs, suff_lens, strict=True)):
-                    suff_in[bi, :sl] = se
-                    attn_mask[bi, l_pref : l_pref + sl] = 1
-                    pos_ids[bi, :sl] = torch.arange(l_pref, l_pref + sl, dtype=torch.long, device=self.device)
-
-                kv_b = _repeat_past_key_values(base_kv, bs)
-                cache_pos = torch.arange(l_pref, l_pref + max_s, dtype=torch.long, device=self.device)
-                out_b = self.llm(
-                    inputs_embeds=suff_in,
-                    attention_mask=attn_mask,
-                    position_ids=pos_ids,
-                    cache_position=cache_pos,
-                    past_key_values=kv_b,
-                    use_cache=False,
+                l_pref = int(prefix_full.shape[1])
+                pref_mask = torch.ones((1, l_pref), dtype=torch.long, device=self.device)
+                pref_pos = torch.arange(l_pref, dtype=torch.long, device=self.device).unsqueeze(0)
+                pref_runner = backbone if use_fp32_hidden_head else self.llm
+                pref_out = pref_runner(
+                    inputs_embeds=prefix_full,
+                    attention_mask=pref_mask,
+                    position_ids=pref_pos,
+                    use_cache=True,
                 )
-                b_idx = torch.arange(bs, device=self.device)
-                last_p = torch.tensor([sl - 1 for sl in suff_lens], dtype=torch.long, device=self.device)
-                last_logits = out_b.logits[b_idx, last_p]
-                sc_b = last_logits[:, self.yes_token_id].float() - last_logits[:, self.no_token_id].float()
-                all_scores.append(sc_b)
+                base_kv = pref_out.past_key_values
+
+                for s in range(0, len(parsed), candidate_batch_size):
+                    chunk = parsed[s : s + candidate_batch_size]
+                    bs = len(chunk)
+                    suff_embs = [self._embed_tokens(s_ids) for _p, s_ids in chunk]
+                    suff_lens = [int(e.shape[0]) for e in suff_embs]
+                    max_s = max(suff_lens)
+
+                    suff_in = torch.zeros((bs, max_s, hidden_size), dtype=emb_dtype, device=self.device)
+                    attn_mask = torch.zeros((bs, l_pref + max_s), dtype=torch.long, device=self.device)
+                    attn_mask[:, :l_pref] = 1
+                    pos_ids = torch.zeros((bs, max_s), dtype=torch.long, device=self.device)
+                    for bi, (se, sl) in enumerate(zip(suff_embs, suff_lens, strict=True)):
+                        suff_in[bi, :sl] = se
+                        attn_mask[bi, l_pref : l_pref + sl] = 1
+                        pos_ids[bi, :sl] = torch.arange(l_pref, l_pref + sl, dtype=torch.long, device=self.device)
+
+                    kv_b = _repeat_past_key_values(base_kv, bs)
+                    cache_pos = torch.arange(l_pref, l_pref + max_s, dtype=torch.long, device=self.device)
+                    b_idx = torch.arange(bs, device=self.device)
+                    last_p = torch.tensor([sl - 1 for sl in suff_lens], dtype=torch.long, device=self.device)
+                    if use_fp32_hidden_head:
+                        out_b = backbone(
+                            inputs_embeds=suff_in,
+                            attention_mask=attn_mask,
+                            position_ids=pos_ids,
+                            cache_position=cache_pos,
+                            past_key_values=kv_b,
+                            use_cache=False,
+                        )
+                        last_h = out_b.last_hidden_state[b_idx, last_p]
+                        sc_b = self._project_yes_no_fp32(last_h)
+                    else:
+                        out_b = self.llm(
+                            inputs_embeds=suff_in,
+                            attention_mask=attn_mask,
+                            position_ids=pos_ids,
+                            cache_position=cache_pos,
+                            past_key_values=kv_b,
+                            use_cache=False,
+                        )
+                        last_logits = out_b.logits[b_idx, last_p]
+                        sc_b = last_logits[:, self.yes_token_id].float() - last_logits[:, self.no_token_id].float()
+                    all_scores.append(sc_b)
 
         return torch.cat(all_scores, dim=0)
 

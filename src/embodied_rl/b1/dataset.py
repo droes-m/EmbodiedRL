@@ -1199,3 +1199,399 @@ def audit_splits(
     tag = "_".join(split_names)
     (ds_dir / f"audit_{tag}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+def compute_canonical_split_digest(
+    ds_dir: Path,
+    split_name: str,
+    *,
+    include_decoded_rgb: bool = True,
+) -> dict[str, Any]:
+    """Compute canonical SHA-256 digests of IDs, physics, labels, pair completeness, and decoded RGB arrays.
+
+    Decouples physical/label identity (must match 100% bit-for-bit across Mac CPU and Colab GPU!) from
+    OpenGL backend rendering differences (Apple CGL vs NVIDIA EGL), while explicitly measuring both.
+    """
+    split_dir = ds_dir / "splits" / split_name
+    manifest_path = split_dir / "manifest.jsonl"
+    labels_path = split_dir / "labels.jsonl"
+    if not manifest_path.exists() or not labels_path.exists():
+        raise FileNotFoundError(f"Missing manifest/labels for split '{split_name}' in {split_dir}")
+
+    manifest = sorted(
+        (json.loads(ln) for ln in manifest_path.read_text(encoding="utf-8").splitlines() if ln.strip()),
+        key=lambda r: (str(r["root_id"]), str(r["history_id"])),
+    )
+    labels = sorted(
+        (json.loads(ln) for ln in labels_path.read_text(encoding="utf-8").splitlines() if ln.strip()),
+        key=lambda r: (str(r["root_id"]), str(r["history_id"])),
+    )
+
+    h_ids = hashlib.sha256()
+    h_phys = hashlib.sha256()
+    h_labels = hashlib.sha256()
+    h_action_matrix = hashlib.sha256()
+    h_rgb = hashlib.sha256()
+
+    by_root: dict[str, list[str]] = {}
+    root_ids: list[str] = []
+    history_ids: list[str] = []
+    lateral_bad_pairs: list[str] = []
+    for row in labels:
+        rid = str(row["root_id"])
+        hid = str(row["history_id"])
+        var = str(row["variant"])
+        pkind = str(row.get("pair_kind", "lateral"))
+        by_root.setdefault(rid, []).append(var)
+        root_ids.append(rid)
+        history_ids.append(hid)
+        if "hidden_state" not in row or row["hidden_state"] is None:
+            raise ValueError(f"Canonical digest missing required 'hidden_state' on {split_name}/{hid}")
+        h_ids.update(json.dumps([rid, hid, var, pkind, str(row.get("shape_name", ""))], sort_keys=True).encode("utf-8"))
+        phys_rec = {
+            "root_id": rid,
+            "history_id": hid,
+            "variant": var,
+            "action_offsets_mm": row.get("action_offsets_mm"),
+            "hidden_state": row["hidden_state"],
+        }
+        h_phys.update(json.dumps(phys_rec, sort_keys=True).encode("utf-8"))
+        lbl_rec = {
+            "root_id": rid,
+            "history_id": hid,
+            "action_success": row.get("action_success"),
+            "obs_labels": row.get("obs_labels"),
+        }
+        h_labels.update(json.dumps(lbl_rec, sort_keys=True).encode("utf-8"))
+        mat_rec = [
+            rid,
+            hid,
+            var,
+            [int(x) for x in (row.get("action_offsets_mm") or [])],
+            [[int(bool(b)) for b in g_vec] for g_vec in (row.get("action_success") or [])],
+        ]
+        h_action_matrix.update(json.dumps(mat_rec, separators=(",", ":")).encode("utf-8"))
+
+    # Require exact 1-to-1 history_id equality between manifest.jsonl and labels.jsonl
+    manifest_hids = {str(m["history_id"]) for m in manifest}
+    label_hids = set(history_ids)
+    manifest_label_mismatch = len(manifest_hids ^ label_hids)
+
+    by_root_lat: dict[str, list[str]] = {}
+    for row in labels:
+        if str(row.get("pair_kind", "lateral")) == "lateral":
+            by_root_lat.setdefault(str(row["root_id"]), []).append(str(row["variant"]))
+    for rid, vs in sorted(by_root_lat.items()):
+        if sorted(vs) != ["neg", "pos"]:
+            lateral_bad_pairs.append(rid)
+
+    incomplete_roots = [rid for rid, vs in sorted(by_root.items()) if len(vs) != 2]
+    rgb_clips_hashed = 0
+    rgb_t0_mismatches = 0
+    if include_decoded_rgb:
+        man_by_root: dict[str, list[dict[str, Any]]] = {}
+        for m in manifest:
+            man_by_root.setdefault(str(m["root_id"]), []).append(m)
+            cfile = m.get("clip_file")
+            if not cfile:
+                continue
+            cpath = split_dir / str(cfile)
+            if not cpath.exists():
+                raise FileNotFoundError(f"Missing clip file during canonical digest: {cpath}")
+            with np.load(cpath) as arr:
+                frames = np.ascontiguousarray(arr["frames"])
+                tms = np.ascontiguousarray(arr["times_ms"]) if "times_ms" in arr else np.zeros(0, dtype=np.int32)
+            h_rgb.update(str(m["history_id"]).encode("utf-8"))
+            h_rgb.update(frames.tobytes())
+            h_rgb.update(tms.tobytes())
+            rgb_clips_hashed += 1
+        for rid, rows in sorted(man_by_root.items()):
+            if len(rows) == 2 and rows[0].get("clip_file") and rows[1].get("clip_file"):
+                with np.load(split_dir / str(rows[0]["clip_file"])) as a0, np.load(split_dir / str(rows[1]["clip_file"])) as a1:
+                    if not np.array_equal(a0["frames"][-1], a1["frames"][-1]):
+                        rgb_t0_mismatches += 1
+
+    return {
+        "split": split_name,
+        "n_histories": len(labels),
+        "n_manifest_rows": len(manifest),
+        "manifest_label_id_mismatch_count": manifest_label_mismatch,
+        "n_roots": len(by_root),
+        "incomplete_roots_count": len(incomplete_roots),
+        "bad_lateral_pairs_count": len(lateral_bad_pairs),
+        "ids_sha256": h_ids.hexdigest(),
+        "physics_sha256": h_phys.hexdigest(),
+        "labels_sha256": h_labels.hexdigest(),
+        "action_success_matrix_sha256": h_action_matrix.hexdigest(),
+        "decoded_rgb_sha256": h_rgb.hexdigest() if include_decoded_rgb else None,
+        "rgb_clips_hashed": rgb_clips_hashed,
+        "rgb_t0_mismatches": rgb_t0_mismatches,
+        "root_id_set_sha256": hashlib.sha256("\n".join(sorted(set(root_ids))).encode("utf-8")).hexdigest(),
+    }
+
+
+def verify_splits_against_canonical_reference(
+    ds_dir: Path,
+    split_names: list[str],
+    reference: dict[str, Any],
+    *,
+    require_exact_rgb: bool = False,
+) -> dict[str, Any]:
+    """Verify restored Drive splits match the locally audited canonical reference on IDs, physics, labels, RGB coverage, and zero leakage."""
+    actual_splits: dict[str, Any] = {}
+    errors: list[str] = []
+    rgb_differences: dict[str, bool] = {}
+
+    seen_roots: dict[str, str] = {}
+    seen_phys_hashes: dict[str, str] = {}
+    seen_clip_hashes: dict[str, str] = {}
+    for sp in split_names:
+        dig = compute_canonical_split_digest(ds_dir, sp, include_decoded_rgb=True)
+        actual_splits[sp] = dig
+        if dig["manifest_label_id_mismatch_count"] > 0:
+            errors.append(f"{sp}: manifest/labels history_id mismatch count={dig['manifest_label_id_mismatch_count']}")
+        if dig["incomplete_roots_count"] > 0:
+            errors.append(f"{sp}: {dig['incomplete_roots_count']} incomplete root pairs")
+        if dig["bad_lateral_pairs_count"] > 0:
+            errors.append(f"{sp}: {dig['bad_lateral_pairs_count']} lateral pairs missing exact pos/neg pair")
+        if dig["rgb_clips_hashed"] != dig["n_histories"]:
+            errors.append(f"{sp}: RGB clip coverage mismatch ({dig['rgb_clips_hashed']}/{dig['n_histories']} clips hashed)")
+        if dig["rgb_t0_mismatches"] > 0:
+            errors.append(f"{sp}: {dig['rgb_t0_mismatches']} RGB t=0 mismatches inside pairs")
+        # Cross-split zero-leakage checks over root_id, physics_hash, AND clip_hash
+        man_p = ds_dir / "splits" / sp / "manifest.jsonl"
+        for ln in man_p.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            m = json.loads(ln)
+            rid = str(m["root_id"])
+            if rid in seen_roots and seen_roots[rid] != sp:
+                errors.append(f"Cross-split root_id leakage: {rid} in both '{seen_roots[rid]}' and '{sp}'")
+                break
+            seen_roots[rid] = sp
+            ph = str(m.get("physics_hash") or "")
+            if ph:
+                if ph in seen_phys_hashes and seen_phys_hashes[ph] != sp:
+                    errors.append(f"Cross-split physics_hash leakage: {ph} in both '{seen_phys_hashes[ph]}' and '{sp}'")
+                    break
+                seen_phys_hashes[ph] = sp
+            ch = str(m.get("clip_hash") or "")
+            if ch:
+                if ch in seen_clip_hashes and seen_clip_hashes[ch] != sp:
+                    errors.append(f"Cross-split clip_hash leakage: {ch} in both '{seen_clip_hashes[ch]}' and '{sp}'")
+                    break
+                seen_clip_hashes[ch] = sp
+
+        ref_sp = reference.get("splits", {}).get(sp)
+        if ref_sp is None:
+            errors.append(f"{sp}: missing from canonical reference")
+            continue
+        for key in ("n_histories", "n_roots", "ids_sha256", "physics_sha256", "labels_sha256"):
+            if dig.get(key) != ref_sp.get(key):
+                errors.append(f"{sp}: canonical {key} mismatch (actual={dig.get(key)}, ref={ref_sp.get(key)})")
+        if ref_sp.get("action_success_matrix_sha256") is not None:
+            if dig.get("action_success_matrix_sha256") != ref_sp.get("action_success_matrix_sha256"):
+                errors.append(
+                    f"{sp}: canonical action_success_matrix_sha256 mismatch "
+                    f"(actual={dig.get('action_success_matrix_sha256')}, ref={ref_sp.get('action_success_matrix_sha256')})"
+                )
+        rgb_diff = dig.get("decoded_rgb_sha256") != ref_sp.get("decoded_rgb_sha256")
+        rgb_differences[sp] = rgb_diff
+        if require_exact_rgb and rgb_diff:
+            errors.append(
+                f"{sp}: decoded_rgb_sha256 differs (actual={dig.get('decoded_rgb_sha256')}, ref={ref_sp.get('decoded_rgb_sha256')})"
+            )
+
+    return {
+        "verified": len(errors) == 0,
+        "errors": errors,
+        "rgb_backend_differs": rgb_differences,
+        "splits": actual_splits,
+    }
+
+
+def compute_action_success_matrix_sha256(labels: list[dict[str, Any]]) -> str:
+    """Deterministic SHA-256 over the ordered binary `action_success` matrix, offsets, and IDs."""
+    ordered = sorted(labels, key=lambda r: (str(r["root_id"]), str(r["history_id"]), str(r["variant"])))
+    h = hashlib.sha256()
+    for row in ordered:
+        mat_rec = [
+            str(row["root_id"]),
+            str(row["history_id"]),
+            str(row["variant"]),
+            [int(x) for x in (row.get("action_offsets_mm") or [])],
+            [[int(bool(b)) for b in g_vec] for g_vec in (row.get("action_success") or [])],
+        ]
+        h.update(json.dumps(mat_rec, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
+
+
+def compute_selected_subset_digest(
+    labels: list[dict[str, Any]],
+    *,
+    n_pairs: int | None = None,
+) -> dict[str, Any]:
+    """Compute canonical digest for the exact nested lateral root subset used by training/eval (P0.3A)."""
+    lat = [r for r in labels if str(r.get("pair_kind", "lateral")) == "lateral"]
+    uniq_roots = sorted({str(r["root_id"]) for r in lat})
+    if n_pairs is not None:
+        if int(n_pairs) > len(uniq_roots):
+            raise ValueError(f"Requested n_pairs={n_pairs}, but split only has {len(uniq_roots)} lateral roots.")
+        chosen_roots = uniq_roots[: int(n_pairs)]
+    else:
+        chosen_roots = uniq_roots
+    root_set = set(chosen_roots)
+    selected = sorted(
+        (r for r in lat if str(r["root_id"]) in root_set),
+        key=lambda r: (str(r["root_id"]), str(r["variant"])),
+    )
+    hids = [str(r["history_id"]) for r in selected]
+    if len(set(hids)) != len(hids):
+        raise ValueError("Duplicate history_id detected inside selected lateral subset!")
+    return {
+        "n_pairs": len(chosen_roots),
+        "n_histories": len(selected),
+        "selected_root_ids_sha256": hashlib.sha256("\n".join(chosen_roots).encode("utf-8")).hexdigest(),
+        "selected_history_ids_sha256": hashlib.sha256("\n".join(hids).encode("utf-8")).hexdigest(),
+        "selected_action_success_matrix_sha256": compute_action_success_matrix_sha256(selected),
+    }
+
+
+def verify_feature_label_alignment(
+    feats: dict[str, np.ndarray],
+    meta: dict[str, Any],
+    labels: list[dict[str, Any]],
+    *,
+    expected_clip_mode: str = "full",
+    expected_dataset_hash: str | None = None,
+    expected_split: str | None = None,
+    manifest_rows: list[dict[str, Any]] | None = None,
+    full_split_history_ids: set[str] | None = None,
+    expected_shards_sha256: str | None = None,
+    expected_manifest_fingerprint: str | None = None,
+    expected_binding_sha256: str | None = None,
+    require_pinned_references: bool = False,
+) -> dict[str, Any]:
+    """Verify exact 1-to-1 binding between vision cache features, full manifest IDs, clip_mode, and labels (P0.3B).
+
+    Detects missing/extra IDs (including stray extra features beyond the full split manifest), wrong
+    clip_mode/dataset_hash/split, shard/fingerprint tampering, non-finite values, shape mismatches,
+    and (via `feature_id_binding_sha256` & `shards_sha256`) any row permutation swapping `history A` with `B`.
+    """
+    errors: list[str] = []
+    if str(meta.get("clip_mode")) != str(expected_clip_mode):
+        errors.append(f"clip_mode mismatch: actual={meta.get('clip_mode')}, expected={expected_clip_mode}")
+    if expected_dataset_hash is not None and str(meta.get("dataset_hash")) != str(expected_dataset_hash):
+        errors.append(f"dataset_hash mismatch: actual={meta.get('dataset_hash')}, expected={expected_dataset_hash}")
+    if expected_split is not None and str(meta.get("split")) != str(expected_split):
+        errors.append(f"split mismatch: actual={meta.get('split')}, expected={expected_split}")
+
+    ordered_labels = sorted(labels, key=lambda r: (str(r["root_id"]), str(r["history_id"])))
+    label_hids = [str(r["history_id"]) for r in ordered_labels]
+    if len(set(label_hids)) != len(label_hids):
+        errors.append("Duplicate history_id in labels")
+    label_hid_set = set(label_hids)
+    feat_hid_set = set(feats.keys())
+    missing_in_feats = sorted(label_hid_set - feat_hid_set)
+    if missing_in_feats:
+        errors.append(f"Missing {len(missing_in_feats)} label history_ids in vision cache: {missing_in_feats[:5]}")
+
+    man_by_hid: dict[str, dict[str, Any]] = {}
+    if manifest_rows is not None:
+        for m in manifest_rows:
+            hid = str(m["history_id"])
+            if hid in man_by_hid:
+                errors.append(f"Duplicate history_id '{hid}' in manifest_rows")
+                break
+            man_by_hid[hid] = m
+        missing_in_man = sorted(label_hid_set - set(man_by_hid.keys()))
+        if missing_in_man:
+            errors.append(f"Missing {len(missing_in_man)} label history_ids in manifest: {missing_in_man[:5]}")
+
+    # Strict full-cache ID equality check (rejects stray extra features such as a 401st val feature!)
+    expected_full_ids = (
+        set(full_split_history_ids)
+        if full_split_history_ids is not None
+        else (set(man_by_hid.keys()) if man_by_hid else label_hid_set)
+    )
+    extra_in_feats = sorted(feat_hid_set - expected_full_ids)
+    missing_full_in_feats = sorted(expected_full_ids - feat_hid_set)
+    if extra_in_feats:
+        errors.append(f"Unexpected {len(extra_in_feats)} extra history_ids in vision cache: {extra_in_feats[:5]}")
+    if missing_full_in_feats:
+        errors.append(
+            f"Missing {len(missing_full_in_feats)} full-split history_ids in vision cache: {missing_full_in_feats[:5]}"
+        )
+
+    expected_shape = (
+        int(meta["n_time"]),
+        int(meta["pool_grid"]),
+        int(meta["pool_grid"]),
+        int(meta["d_vis"]),
+    )
+    h_bind = hashlib.sha256()
+    n_checked = 0
+    for row in ordered_labels:
+        hid = str(row["history_id"])
+        arr = feats.get(hid)
+        if arr is None:
+            continue
+        arr_c = np.ascontiguousarray(arr)
+        if tuple(arr_c.shape) != expected_shape:
+            errors.append(f"Feature shape mismatch for {hid}: got {tuple(arr_c.shape)}, expected {expected_shape}")
+            break
+        if not np.all(np.isfinite(arr_c)):
+            errors.append(f"Non-finite feature values for {hid}")
+            break
+        f_sha = hashlib.sha256(arr_c.tobytes()).hexdigest()
+        clip_hash = str(man_by_hid[hid].get("clip_hash", "")) if hid in man_by_hid else ""
+        h_bind.update(
+            json.dumps(
+                [hid, str(row["root_id"]), str(row["variant"]), f_sha, clip_hash],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        n_checked += 1
+
+    shards_meta = meta.get("shards", {})
+    h_shards = hashlib.sha256(
+        json.dumps(
+            sorted((str(k), str(v.get("sha256", ""))) for k, v in shards_meta.items()),
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    binding_sha = h_bind.hexdigest()
+    actual_fp = str(meta.get("manifest_fingerprint") or "")
+
+    if require_pinned_references:
+        if not expected_shards_sha256:
+            errors.append("Missing required pinned expected_shards_sha256 reference")
+        if not expected_manifest_fingerprint:
+            errors.append("Missing required pinned expected_manifest_fingerprint reference")
+
+    if expected_shards_sha256 is not None and h_shards != str(expected_shards_sha256):
+        errors.append(f"shards_sha256 mismatch: actual={h_shards}, expected={expected_shards_sha256}")
+    if expected_manifest_fingerprint is not None and actual_fp != str(expected_manifest_fingerprint):
+        errors.append(
+            f"manifest_fingerprint mismatch: actual={actual_fp}, expected={expected_manifest_fingerprint}"
+        )
+    if expected_binding_sha256 is not None and binding_sha != str(expected_binding_sha256):
+        errors.append(
+            f"feature_id_binding_sha256 mismatch (possible feature-row permutation!): "
+            f"actual={binding_sha}, expected={expected_binding_sha256}"
+        )
+
+    return {
+        "verified": len(errors) == 0,
+        "errors": errors,
+        "n_histories_verified": n_checked,
+        "n_cache_total_histories": len(feats),
+        "clip_mode": meta.get("clip_mode"),
+        "dataset_hash": meta.get("dataset_hash"),
+        "split": meta.get("split"),
+        "backbone": meta.get("backbone"),
+        "hub_revision": meta.get("hub_revision"),
+        "manifest_fingerprint": actual_fp,
+        "shards_sha256": h_shards,
+        "feature_id_binding_sha256": binding_sha,
+    }

@@ -182,8 +182,11 @@ training:
   micro_batch: 4
   grad_accum: 4
   max_epochs: 3
-  hard_negative_ratios: [0.50, 0.25, 0.25]  # [6-12mm hard, 18-48mm medium, uniform random]
-  kv_parity_eval_histories: 16
+  checkpoint_every_updates: 100
+  hard_negative_ratios: [0.50, 0.25, 0.25]  # [6-12mm hard, 18-48mm medium, uniform random mixture]
+  kv_parity_eval_pairs: 32                  # 32 complete pairs = 64 histories x 2 goals = 128 decisions (all 4 dir x goal quadrants)
+  kv_parity_min_argmax_match: 0.98
+  kv_parity_max_win_to_fail_flips: 0
   max_cu_budget: 100.0
   week3_cu_cap: 40.0
 

@@ -88,17 +88,27 @@ Naast taaksucces, AUPRC en gepaarde metrics (`both_directions`, `both_goals`, `d
 
 ---
 
-## 5. Gefaseerde uitvoering & 40 CU Week 3-plafond
+## 5. Gefaseerde uitvoering & herziene Week 3-begroting (op basis van echte L4-metingen)
 
-| Fase | Scope | Richtbudget | Poort vóór volgende fase |
+### 5.1 Gedocumenteerde mechanische afwijking (zonder benchmark-aanpassing op `val`/`test`)
+Op de aanvullende 512-paren ontwikkelset (`seed 1403`, 50.176 trajecten) haalt het orakel **93,31%** tegenover **84,38%** voor Enhanced RGB Ridge (**8,93 pp** ruimte t.o.v. de oorspronkelijke 10 pp-eis; op de pilot `train 250 paren -> val 200 paren` is de ruimte **9,75 pp**: `94,63%` vs. `84,88%`). We passen de benchmark niet meer aan na inzage van `val`, documenteren deze mechanische afwijking expliciet, en gebruiken Gate B1 als wetenschappelijke proef voor visuele koppeling en semantische taaltransfer.
+
+### 5.2 Herziene L4-raming (`8,74 ex/s` train, `0,921 hist/s` val, ~`2,73 CU/uur`)
+- **1 pilotrun zonder semantische eval** (`n_pairs=250`, 500 hist, 3 epochs + 3× volledige 400-hist `val` + 128-beslissingen KV-pariteit): **~48–55 min (~2,2–2,6 CU)**.
+- **1 pilotrun met semantische eval (`A0–A4`)**: **~65–75 min (~3,0–3,4 CU)**.
+- **1 volledige run (`n_pairs=1000`, 2.000 hist, 3 epochs + val)**: **~115–125 min (~5,2–5,8 CU)**.
+- **Colab-uitvoering:** onbeheerde Background Execution met gesloten browser vereist **Colab Pro+**; op **Colab Pro / Google AI Pro** draaien we één bewaakte job per keer met wakkere Mac en actieve browserverbinding, inclusief fail-fast queue, totale runtime-deadline, en SHA-256 geverifieerde Drive-checkpointgeneraties vóór `runtime.unassign()`.
+
+### 5.3 Aanbevolen volgorde & budget (40 CU Week 3-plafond)
+
+| Fase | Scope | Werkelijk / Herziene raming | Poort vóór volgende fase |
 |---|---|---:|---|
-| **3A — Data & Audit** | `collect` + `audit` van `train` (1.000 paren), `val` (200 paren) en aanvullende dev-check | **0 CU** | Zero-leakage, orakel ≥ 90%, gedocumenteerde headroom |
-| **3B — Persistente cache & doorvoer** | Encode `train`+`val` (`full`, `repeat_last`, `repeat_first` + val-interventies; ~2,2 GiB op Drive + lokale disk met SHA-256) + 20-update & 50-history CUDA-synced benchmark | **2 CU** | Gemeten voorbeelden/s, eval-snelheid, VRAM ≥ 2 GiB marge, KV-cache actie-equivalentie bewezen |
-| **3C — Pilot (500 geschiedenissen, seed 101)** | `B1.1` vs `B1.2` vs `B1.1_repeat_last` vs `B1.1_repeat_first` + baselines | **4 CU** | **Gate 3 (Val):** dir ≥ 90%, speed/rot ≥ 75%, ≥ +10 pp vs sterkste enkelbeeldcontrole (`repeat_first`/`repeat_last`) |
-| **3D — Taalhypothese-pilots** | **Experiment A** (zero-shot semantische transfer incl. `mm → cm`) + **Experiment B** (`B1.1_code` met arbitraire codes) | **3 CU** | Direct bewijs of Qwens taalpretraining bijdraagt |
-| **3E — Definitieve vergelijking (2.000 hist, 3 seeds)** | `B1.1` + `B1.2` + sterkste controles over seeds `101, 202, 303` → `freeze` (`selection.json`) | **22 CU** | Locked `selection.json` op `val` vóór blinde test |
-| **3F — Aanvullende leercurve** | Extra punten (`100`, `500` geschiedenissen) indien binnen budget | **5 CU** | Volledige datakromme |
-| **Reserve** | Uitsluitend herstel/verificatie | **4 CU** | — |
-| **Totaal Week 3** | | **40 CU** | Hard plafond |
+| **3A — Data & Audit** | `collect` + `audit` van `train` (1.000 paren), `val` (200 paren) + canonieke SHA-256 referentie (`configs/gate_b1_canonical_splits.json`) | **0 CU** (klaar) | Zero-leakage PASS, canonieke fysica/label-hashes vastgelegd |
+| **3B — Persistente cache, doorvoer & P0.1/P0.2 pariteit** | Alle 8 V-JEPA 2.1 caches op Drive (`splits_*.tar`) + hercontrole FP32-projector KV-pariteit op 32 paren (128 beslissingen, alle 4 kwadranten) | **~2,2 CU** (`1,87 CU` besteed + `~0,3 CU` pariteitscheck) | `argmax_match ≥ 98%`, `success→fail flips = 0`, canonieke Drive-verificatie PASS |
+| **3C — Bewaakte B1.1-pilot + controles (500 hist, seed 101)** | Volgorde: `B1.1 full` → `B1.1 repeat_first` → `B1.1 repeat_last` → (indien koppeling slaagt) `B1.2 LoRA`, semantische eval uit (`OFF`) | **~10–11 CU** (~2,5 CU × 4) | **Gate 3 (Val):** dir ≥ 90%, speed/rot ≥ 75%, ≥ +10 pp vs sterkste enkelbeeldcontrole (`repeat_first`) |
+| **3D — Geïsoleerde taalhypothese (`A0–A4` & `B`)** | Geïsoleerde **Experiment A** matrix (`A0 train`, `A1 paraphrase`, `A2 unit_only`, `A3 semantic_transfer`, `A4 unit_conflict` `±6/±12 mm vs cm`) + **Experiment B** (`b1.1_ordered` + `b1.1_code`) | **~6 CU** | Direct bewijs van semantische & eenhedentransfer los van ruimtelijke ordening |
+| **3E — Gerichte opschaling (2.000 hist)** | Winnende variant(en) uit 3C over 3 seeds (`101, 202, 303`, ~16–18 CU per 3-seed-variant) → `freeze` (`selection.json`) | **~18–20 CU** | Locked `selection.json` op `val` vóór blinde test (met matching-seed MLP-baselines) |
+| **Reserve** | Uitsluitend herstel/verificatie | **~2–3 CU** | — |
+| **Totaal Week 3** | | **≤ 40 CU** | Hard plafond (2e 3-seed-variant bij 2.000 hist schuift zo nodig naar Week 4-budget) |
 
 *(De blinde evaluatie op `test_id` + `test_ood` en de optionele `B1.3` future-prediction head volgen in Week 4 binnen het aparte 35 CU-plafond.)*

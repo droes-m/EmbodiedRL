@@ -18,9 +18,16 @@ import stat
 import subprocess
 import tarfile
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNNER_SH = REPO_ROOT / "scripts" / "run_b1_colab_smoke.sh"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_local_account_file(monkeypatch) -> None:
+    monkeypatch.setenv("EXPECTED_GOOGLE_EMAIL", "")
 
 
 def _make_mock_colab(tmp_path: Path, *, fail_exec: bool = False, fail_stop: bool = False) -> tuple[Path, Path]:

@@ -24,6 +24,10 @@ SESSION="embodied_b1_w3"
 PHASE="encode_benchmark"
 VARIANT="b1.1"
 CLIP_MODE="full"
+ACTION_LOSS="bce"
+INTERMEDIATE_VAL_PAIRS=""
+TRAIN_EVAL_PAIRS=""
+SOURCE_TRAIN_RUN_NAME=""
 N_PAIRS="250"
 SEED="101"
 MAX_EPOCHS="3"
@@ -38,6 +42,12 @@ CU_PHASE="week3"
 CU_LEDGER_FILE="${CU_LEDGER_FILE:-runs/b1/cu_ledger.jsonl}"
 DETACH="0"
 AUTO_STOP="1"
+RUN_SEMANTIC_EVAL="0"
+STRICT_KV_PARITY="0"
+RUN_BASELINES="0"
+USE_DRIVEMOUNT="0"
+RCLONE_CONF="${B1_LOCAL_RCLONE_CONF:-}"
+RCLONE_REMOTE_NAME="${B1_RCLONE_REMOTE_NAME:-embodied_gdrive}"
 MODE="run"  # run | status | tail | fetch
 
 while [[ $# -gt 0 ]]; do
@@ -47,6 +57,10 @@ while [[ $# -gt 0 ]]; do
     --phase) PHASE="$2"; shift 2 ;;
     --variant) VARIANT="$2"; shift 2 ;;
     --clip-mode) CLIP_MODE="$2"; shift 2 ;;
+    --action-loss) ACTION_LOSS="$2"; shift 2 ;;
+    --intermediate-val-pairs) INTERMEDIATE_VAL_PAIRS="$2"; shift 2 ;;
+    --train-eval-pairs) TRAIN_EVAL_PAIRS="$2"; shift 2 ;;
+    --source-run-name) SOURCE_TRAIN_RUN_NAME="$2"; shift 2 ;;
     --n-pairs) N_PAIRS="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --max-epochs) MAX_EPOCHS="$2"; shift 2 ;;
@@ -60,6 +74,11 @@ while [[ $# -gt 0 ]]; do
     --colab-bin) COLAB_BIN="$2"; shift 2 ;;
     --detach) DETACH="1"; shift ;;
     --no-auto-stop) AUTO_STOP="0"; shift ;;
+    --run-semantic-eval) RUN_SEMANTIC_EVAL="1"; shift ;;
+    --strict-kv-parity) STRICT_KV_PARITY="1"; shift ;;
+    --run-baselines) RUN_BASELINES="1"; shift ;;
+    --use-drivemount) USE_DRIVEMOUNT="1"; shift ;;
+    --rclone-conf) RCLONE_CONF="$2"; shift 2 ;;
     --status) MODE="status"; shift ;;
     --tail) MODE="tail"; shift ;;
     --fetch) MODE="fetch"; shift ;;
@@ -74,6 +93,10 @@ if ! command -v "$COLAB_BIN" >/dev/null 2>&1; then
   echo "Error: '$COLAB_BIN' CLI not found." >&2
   exit 1
 fi
+
+# shellcheck source=scripts/_check_colab_account.sh
+source "$REPO_ROOT/scripts/_check_colab_account.sh"
+_load_and_verify_colab_account "$REPO_ROOT" "$COLAB_BIN"
 
 # ── Detached inspection / fetch helpers (use `colab download`, avoiding kernel websocket contention) ──
 if [[ "$MODE" == "status" ]]; then
@@ -132,11 +155,15 @@ if [[ "$MODE" == "fetch" ]]; then
 fi
 
 case "$PHASE" in
-  encode_benchmark|train|eval_semantic) ;;
-  *) echo "Invalid --phase '$PHASE' (expected: encode_benchmark, train, eval_semantic)" >&2; exit 1 ;;
+  encode_benchmark|train|gate_p|eval_semantic) ;;
+  *) echo "Invalid --phase '$PHASE' (expected: encode_benchmark, train, gate_p, eval_semantic)" >&2; exit 1 ;;
 esac
 
-RUN_NAME="${VARIANT}_${CLIP_MODE}_p${N_PAIRS}_s${SEED}"
+LOSS_TAG=""
+if [[ "$ACTION_LOSS" == "rank" ]]; then
+  LOSS_TAG="_rank"
+fi
+RUN_NAME="${VARIANT}${LOSS_TAG}_${CLIP_MODE}_p${N_PAIRS}_s${SEED}"
 RUN_OUT_DIR="${OUT_DIR}/${PHASE}_${RUN_NAME}"
 mkdir -p "$RUN_OUT_DIR" "runs/b1"
 
@@ -231,7 +258,7 @@ COPYFILE_DISABLE=1 tar -czf "$TARBALL" \
   --exclude="data" \
   --exclude="*.pyc" \
   --exclude="*.safetensors" \
-  pyproject.toml RESEARCH.md configs scripts src tests
+  pyproject.toml RESEARCH.md configs notebooks/gate_b1_week3.ipynb scripts src tests
 
 echo "=== Provisioning Colab $GPU (session=$SESSION, phase=$PHASE, variant=$VARIANT, n_pairs=$N_PAIRS, detach=$DETACH, max_runtime=${MAX_RUNTIME_S}s) ==="
 PROV_OK=0
@@ -252,22 +279,41 @@ if [[ "$PROV_OK" != "1" ]]; then
 fi
 sleep 5
 
+RCLONE_REMOTE=""
+RCLONE_REMOTE_CONF_PATH=""
 if [[ -n "$DRIVE_CACHE" ]]; then
-  echo "=== Mounting Google Drive on Colab VM (/content/drive) ==="
-  DM_OK=0
-  for dm_try in 1 2 3; do
-    if "$COLAB_BIN" drivemount -s "$SESSION" /content/drive; then
-      DM_OK=1
-      break
+  if [[ -z "$RCLONE_CONF" && -f "$REPO_ROOT/.embodied_rclone.conf" ]]; then
+    RCLONE_CONF="$REPO_ROOT/.embodied_rclone.conf"
+  fi
+  if [[ "$USE_DRIVEMOUNT" != "1" && -n "$RCLONE_CONF" && -f "$RCLONE_CONF" ]]; then
+    if [[ "$DRIVE_CACHE" == /content/drive/MyDrive/* ]]; then
+      RCLONE_SUBPATH="${DRIVE_CACHE#/content/drive/MyDrive/}"
+      RCLONE_REMOTE="${RCLONE_REMOTE_NAME}:${RCLONE_SUBPATH}"
+    elif [[ "$DRIVE_CACHE" == *:* ]]; then
+      RCLONE_REMOTE="${DRIVE_CACHE#rclone:}"
+    else
+      RCLONE_REMOTE="${RCLONE_REMOTE_NAME}:${DRIVE_CACHE#/}"
     fi
-    if [[ "$dm_try" -lt 3 ]]; then
-      echo "[Retry $dm_try/3] colab drivemount dropped/failed; retrying in 8s..." >&2
-      sleep 8
+    RCLONE_REMOTE_CONF_PATH="/tmp/.embodied_rclone.conf"
+    echo "=== Using persistent rclone Google Drive sync ($RCLONE_REMOTE, ZERO browser popups!) ==="
+    "$COLAB_BIN" upload -s "$SESSION" "$RCLONE_CONF" "$RCLONE_REMOTE_CONF_PATH"
+  else
+    echo "=== Mounting Google Drive on Colab VM (/content/drive) ==="
+    DM_OK=0
+    for dm_try in 1 2 3; do
+      if "$COLAB_BIN" drivemount -s "$SESSION" /content/drive; then
+        DM_OK=1
+        break
+      fi
+      if [[ "$dm_try" -lt 3 ]]; then
+        echo "[Retry $dm_try/3] colab drivemount dropped/failed; retrying in 8s..." >&2
+        sleep 8
+      fi
+    done
+    if [[ "$DM_OK" != "1" ]]; then
+      echo "[ERROR] Failed to mount Google Drive on Colab VM after 3 attempts." >&2
+      exit 1
     fi
-  done
-  if [[ "$DM_OK" != "1" ]]; then
-    echo "[ERROR] Failed to mount Google Drive on Colab VM after 3 attempts." >&2
-    exit 1
   fi
 fi
 
@@ -283,6 +329,10 @@ ENV_ARGS=(
   --env "B1_PHASE=$PHASE"
   --env "B1_VARIANT=$VARIANT"
   --env "B1_CLIP_MODE=$CLIP_MODE"
+  --env "B1_ACTION_LOSS=$ACTION_LOSS"
+  --env "B1_INTERMEDIATE_VAL_PAIRS=$INTERMEDIATE_VAL_PAIRS"
+  --env "B1_TRAIN_EVAL_PAIRS=$TRAIN_EVAL_PAIRS"
+  --env "B1_SOURCE_TRAIN_RUN_NAME=${SOURCE_TRAIN_RUN_NAME:-$RUN_NAME}"
   --env "B1_N_PAIRS=$N_PAIRS"
   --env "B1_SEED=$SEED"
   --env "B1_MAX_EPOCHS=$MAX_EPOCHS"
@@ -290,24 +340,32 @@ ENV_ARGS=(
   --env "B1_TRAIN_ENCODE_MODES=$TRAIN_ENCODE_MODES"
   --env "B1_VAL_ENCODE_MODES=$VAL_ENCODE_MODES"
   --env "B1_DRIVE_CACHE_DIR=$DRIVE_CACHE"
+  --env "B1_RCLONE_REMOTE=$RCLONE_REMOTE"
+  --env "B1_RCLONE_CONF=$RCLONE_REMOTE_CONF_PATH"
+  --env "B1_DRIVE_GUARD_SHA256=${DRIVE_GUARD_SHA256:-}"
   --env "B1_RUN_NAME=$RUN_NAME"
   --env "B1_MAX_RUNTIME_S=$MAX_RUNTIME_S"
   --env "B1_AUTO_UNASSIGN=$ENABLE_AUTO_UNASSIGN"
+  --env "B1_RUN_SEMANTIC_EVAL=$RUN_SEMANTIC_EVAL"
+  --env "B1_STRICT_KV_PARITY=$STRICT_KV_PARITY"
+  --env "B1_RUN_BASELINES=$RUN_BASELINES"
 )
 
 if [[ "$DETACH" == "1" ]]; then
-  echo "=== Launching DETACHED Gate B1 Week 3 job on $GPU (session=$SESSION) ==="
+  echo "=== Launching DETACHED Gate B1 Week 3 job on $GPU (session=$SESSION, kernel=BUSY for Colab Pro background execution) ==="
   LAUNCH_OK=0
   for launch_attempt in 1 2; do
     : > "$LOG_FILE"
     set +e
+    # Use a short 15s idle timeout: launcher prints confirmation, then stays silent in proc.wait()
+    # so `colab exec` disconnects cleanly while the remote Jupyter kernel remains BUSY (preventing idle kill!).
     "$COLAB_BIN" exec -s "$SESSION" \
-      --timeout 120 \
+      --timeout 15 \
       "${ENV_ARGS[@]}" \
       -f scripts/colab_b1_detach_launcher.py 2>&1 | tee "$LOG_FILE"
     LAUNCH_RC="${PIPESTATUS[0]}"
     set -e
-    if [[ "$LAUNCH_RC" -eq 0 ]]; then
+    if grep -q "\[detach-b1\] Gate B1 worker running in background:" "$LOG_FILE"; then
       LAUNCH_OK=1
       break
     fi
@@ -316,7 +374,7 @@ if [[ "$DETACH" == "1" ]]; then
       sleep 6
       continue
     fi
-    exit "$LAUNCH_RC"
+    exit "${LAUNCH_RC:-1}"
   done
   if [[ "$LAUNCH_OK" != "1" ]]; then
     exit 1

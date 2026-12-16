@@ -33,7 +33,12 @@ def compute_balanced_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
 
 
 def compute_auprc(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """Dependency-free exact Average Precision (AUPRC) in [0, 1]."""
+    """Dependency-free exact Average Precision (AUPRC) in [0, 1] with order-invariant tie grouping.
+
+    Groups tied scores together (matching `sklearn.metrics.average_precision_score`) so BF16 ties
+    never depend on input array ordering: e.g. `compute_auprc([1, 0], [0.0, 0.0]) == 0.5` and
+    `compute_auprc([0, 1], [0.0, 0.0]) == 0.5`.
+    """
     y_t = np.asarray(y_true, dtype=np.int64).ravel()
     y_s = np.asarray(y_score, dtype=np.float64).ravel()
     n_pos = int((y_t == 1).sum())
@@ -41,10 +46,36 @@ def compute_auprc(y_true: np.ndarray, y_score: np.ndarray) -> float:
         return float("nan")
     order = np.argsort(-y_s, kind="mergesort")
     y_sorted = y_t[order]
-    tp = np.cumsum(y_sorted == 1)
-    ranks = np.arange(1, len(y_sorted) + 1, dtype=np.float64)
-    precisions = tp / ranks
-    return float(precisions[y_sorted == 1].sum() / n_pos)
+    s_sorted = y_s[order]
+
+    # Group distinct descending score thresholds (exact sklearn definition: sum_k (R_k - R_{k-1}) * P_k)
+    distinct_idx = np.where(np.diff(s_sorted) != 0)[0]
+    threshold_idxs = np.r_[distinct_idx, y_sorted.size - 1]
+    tps = np.cumsum(y_sorted == 1)[threshold_idxs].astype(np.float64)
+    totals = (threshold_idxs + 1).astype(np.float64)
+    precisions = tps / totals
+    recalls = tps / float(n_pos)
+    prev_recalls = np.r_[0.0, recalls[:-1]]
+    return float(np.sum((recalls - prev_recalls) * precisions))
+
+
+def summarize_vjepa_spatial_3x3(feat_4d: np.ndarray) -> np.ndarray:
+    """Spatially preserved 3x3 pooled V-JEPA representation (`T x 3 x 3 x D` -> pooled & projected stats).
+
+    Unlike `summarize_vjepa_clip_feature` (4D global/top-bottom vectors), pools the 6x6 spatial grid to
+    a 3x3 grid per temporal step (2x2 average pooling) and keeps both the final 3x3 grid and temporal
+    delta (last - first) across all 9 spatial cells -> `(18, D_v)` compressed via cell-wise stats +
+    per-cell projection for stronger non-Qwen V-JEPA MLP baselines.
+    """
+    f = feat_4d.astype(np.float32)  # (T, 6, 6, D)
+    t_len, gh, gw, d_v = f.shape
+    bh, bw = max(1, gh // 3), max(1, gw // 3)
+    h_use, w_use = bh * 3, bw * 3
+    f_crop = f[:, :h_use, :w_use, :]
+    grid = f_crop.reshape(t_len, 3, bh, 3, bw, d_v).mean(axis=(2, 4))  # (T, 3, 3, D)
+    g_last = grid[-1]  # (3, 3, D)
+    g_delta = grid[-1] - grid[0]  # (3, 3, D)
+    return np.concatenate([g_last.reshape(9, d_v), g_delta.reshape(9, d_v)], axis=0)  # (18, D)
 
 
 def summarize_vjepa_clip_feature(feat_4d: np.ndarray) -> np.ndarray:

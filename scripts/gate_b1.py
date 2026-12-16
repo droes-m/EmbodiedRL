@@ -229,6 +229,39 @@ def _cmd_smoke(args: argparse.Namespace) -> None:
         sys.exit(4)
 
 
+def _cmd_verify_canonical(args: argparse.Namespace) -> None:
+    from embodied_rl.b1.dataset import (
+        compute_canonical_split_digest,
+        compute_dataset_hash,
+        get_dataset_dir,
+        verify_splits_against_canonical_reference,
+    )
+
+    cfg = load_b1_config(args.config)
+    ds_dir = get_dataset_dir(cfg, out_dir=args.out_dir)
+    if args.write is not None:
+        splits_out = {sp: compute_canonical_split_digest(ds_dir, sp, include_decoded_rgb=True) for sp in args.split}
+        payload = {
+            "dataset_hash": compute_dataset_hash(cfg),
+            "splits": splits_out,
+        }
+        args.write.parent.mkdir(parents=True, exist_ok=True)
+        args.write.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(payload, indent=2), flush=True)
+        return
+
+    ref = json.loads(args.reference.read_text(encoding="utf-8"))
+    res = verify_splits_against_canonical_reference(
+        ds_dir, args.split, ref, require_exact_rgb=args.require_exact_rgb
+    )
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2), flush=True)
+    if not res["verified"]:
+        sys.exit(3)
+
+
 def _cmd_train(args: argparse.Namespace) -> None:
     from embodied_rl.b1.train import train_b1_variant
 
@@ -247,7 +280,11 @@ def _cmd_train(args: argparse.Namespace) -> None:
         resume=not args.no_resume,
         max_updates=args.max_updates,
         val_max_pairs=args.val_max_pairs,
+        intermediate_val_pairs=args.intermediate_val_pairs,
+        train_eval_pairs=args.train_eval_pairs,
+        action_loss_type=args.action_loss,
         drive_sync_dir=args.drive_sync_dir,
+        strict_kv_parity=args.strict_kv_parity,
     )
     print(json.dumps(res, indent=2), flush=True)
 
@@ -268,6 +305,22 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         report_path=args.out_json,
     )
     print(json.dumps(rep, indent=2), flush=True)
+    if args.strict_kv_parity:
+        kvp = rep.get("kv_cache_action_parity") or {}
+        expected_pairs = int(cfg.get("training", {}).get("kv_parity_eval_pairs", 32))
+        qcounts = kvp.get("quadrant_counts") or {}
+        req_quads = ("neg_lower", "neg_upper", "pos_lower", "pos_upper")
+        quads_ok = all(int(qcounts.get(q, 0)) >= expected_pairs for q in req_quads)
+        decisions_ok = int(kvp.get("n_decisions_checked", 0)) >= 4 * expected_pairs
+        if not (kvp.get("parity_passed") and decisions_ok and quads_ok):
+            print(
+                f"[GateB1/benchmark ERROR] Strict KV-parity gate FAILED: "
+                f"parity_passed={kvp.get('parity_passed')}, decisions={kvp.get('n_decisions_checked')} "
+                f"(need >={4 * expected_pairs}), quadrants={qcounts}",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(4)
 
 
 def _cmd_eval_val(args: argparse.Namespace) -> None:
@@ -276,6 +329,7 @@ def _cmd_eval_val(args: argparse.Namespace) -> None:
         evaluate_b1_model_split,
         evaluate_language_regression,
         evaluate_train_to_eval_baselines,
+        evaluate_unit_conflict_control,
         verify_predictions_with_mujoco,
     )
     from embodied_rl.b1.model import GateB1QwenModel
@@ -310,6 +364,9 @@ def _cmd_eval_val(args: argparse.Namespace) -> None:
         wrapper = GateB1QwenModel.from_config(cfg, d_vis=int(vis_meta["d_vis"]), variant=args.variant)
         wrapper.load_checkpoint(args.checkpoint)
         pred_path = args.predictions_out or (Path(args.checkpoint).parent / f"predictions_{args.split}_{args.prompt_mode}_{args.clip_mode}.jsonl")
+        obs_pred_path = args.obs_predictions_out or (
+            Path(args.checkpoint).parent / f"obs_predictions_{args.split}_{args.prompt_mode}_{args.clip_mode}.jsonl"
+        )
         rep = evaluate_b1_model_split(
             wrapper,
             cfg,
@@ -317,12 +374,20 @@ def _cmd_eval_val(args: argparse.Namespace) -> None:
             labels,
             split_name=args.split,
             prompt_mode=args.prompt_mode,
+            template_idx=args.template_idx,
             max_pairs=args.max_pairs,
             predictions_path=pred_path,
+            obs_predictions_path=obs_pred_path,
             run_kv_parity_check=args.kv_parity,
-            n_kv_parity_histories=args.kv_parity_n,
+            n_kv_parity_pairs=args.kv_parity_pairs,
+            kv_parity_out_path=args.kv_parity_out,
+            strict_kv_parity=args.strict_kv_parity,
         )
         out["model_eval"] = rep
+        if args.unit_conflict:
+            out["unit_conflict_control"] = evaluate_unit_conflict_control(
+                wrapper, cfg, feats, labels, template_idx=args.template_idx, max_pairs=args.max_pairs
+            )
         if args.language_regression:
             out["language_regression"] = evaluate_language_regression(wrapper, cfg)
         if args.mujoco_replay and pred_path.exists():
@@ -342,9 +407,16 @@ def _cmd_freeze(args: argparse.Namespace) -> None:
     base_res = evaluate_train_to_eval_baselines(
         cfg, train_split=args.train_split, eval_split="val", out_dir=args.out_dir, include_vjepa_mlp=True
     )
-    # Pick strongest cheap baseline on val
+    # Pick strongest cheap baseline on val (includes new V-JEPA Ridge & 3x3 spatial MLP baselines!)
     cheap_cands = []
-    for key in ("no_image_fixed", "enhanced_rgb_ridge", "rgb_mlp_scorer", "vjepa_mlp_probe"):
+    for key in (
+        "no_image_fixed",
+        "enhanced_rgb_ridge",
+        "rgb_mlp_scorer",
+        "vjepa_ridge",
+        "vjepa_mlp_probe",
+        "vjepa_spatial_3x3_mlp",
+    ):
         if base_res.get(key) and base_res[key].get("overall_success") is not None:
             cheap_cands.append((float(base_res[key]["overall_success"]), key, base_res[key]["per_root_success"]))
     cheap_cands.sort(reverse=True)
@@ -518,9 +590,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--seed", type=int, default=101)
     p_smk.set_defaults(func=_cmd_smoke)
 
-    p_tr = sub.add_parser("train", help="Week 3: Train B1.1 / B1.1_code / B1.2 with hard negatives, warmup, and resume.")
+    p_vc = sub.add_parser("verify-canonical", help="Write or verify canonical split physics/label/RGB digests (P0.3).")
+    p_vc.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
+    p_vc.add_argument("--split", nargs="+", default=["train", "val"])
+    p_vc.add_argument("--reference", type=Path, default=Path("configs/gate_b1_canonical_splits.json"))
+    p_vc.add_argument("--write", type=Path, default=None, help="Write canonical reference JSON from local audited splits.")
+    p_vc.add_argument("--require-exact-rgb", action="store_true")
+    p_vc.add_argument("--out-dir", type=Path, default=None)
+    p_vc.add_argument("--out-json", type=Path, default=None)
+    p_vc.set_defaults(func=_cmd_verify_canonical)
+
+    p_tr = sub.add_parser("train", help="Week 3: Train B1.1 / B1.1_ordered / B1.1_code / B1.2 with hard negatives, warmup, and resume.")
     p_tr.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
-    p_tr.add_argument("--variant", choices=["b1.1", "b1.1_code", "b1.2"], default="b1.1")
+    p_tr.add_argument("--variant", choices=["b1.1", "b1.1_ordered", "b1.1_code", "b1.2"], default="b1.1")
     p_tr.add_argument("--clip-mode", choices=["full", "repeat_last", "repeat_first"], default="full")
     p_tr.add_argument("--train-split", type=str, default="train")
     p_tr.add_argument("--val-split", type=str, default="val")
@@ -529,15 +611,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--max-epochs", type=int, default=None)
     p_tr.add_argument("--max-updates", type=int, default=None)
     p_tr.add_argument("--val-max-pairs", type=int, default=None)
+    p_tr.add_argument("--intermediate-val-pairs", type=int, default=None, help="Fast fixed val pair subset for intermediate epochs (full val on final epoch).")
+    p_tr.add_argument("--train-eval-pairs", type=int, default=None, help="Fixed training pair subset evaluated on 49 actions per epoch (opt vs gen check).")
+    p_tr.add_argument("--action-loss", choices=["bce", "rank"], default="bce", help="Action objective: 'bce' (independent) or 'rank' (pairwise softplus).")
     p_tr.add_argument("--run-dir", type=Path, default=None)
     p_tr.add_argument("--out-dir", type=Path, default=None)
-    p_tr.add_argument("--drive-sync-dir", type=Path, default=None)
+    p_tr.add_argument("--drive-sync-dir", type=str, default=None)
     p_tr.add_argument("--no-resume", action="store_true")
+    p_tr.add_argument("--strict-kv-parity", action="store_true")
     p_tr.set_defaults(func=_cmd_train)
 
     p_bm = sub.add_parser("benchmark", help="Phase 3B: CUDA-synced 20-update & 50-history throughput + KV action parity.")
     p_bm.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
-    p_bm.add_argument("--variant", choices=["b1.1", "b1.1_code", "b1.2"], default="b1.1")
+    p_bm.add_argument("--variant", choices=["b1.1", "b1.1_ordered", "b1.1_code", "b1.2"], default="b1.1")
     p_bm.add_argument("--train-split", type=str, default="train")
     p_bm.add_argument("--val-split", type=str, default="val")
     p_bm.add_argument("--warmup-updates", type=int, default=3)
@@ -545,26 +631,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--eval-histories", type=int, default=50)
     p_bm.add_argument("--out-dir", type=Path, default=None)
     p_bm.add_argument("--out-json", type=Path, default=None)
+    p_bm.add_argument("--strict-kv-parity", action="store_true")
     p_bm.set_defaults(func=_cmd_benchmark)
 
-    p_ev = sub.add_parser("eval-val", help="Evaluate checkpoint and/or baselines on val (supports semantic_transfer & KV parity).")
+    p_ev = sub.add_parser("eval-val", help="Evaluate checkpoint and/or baselines on val (supports A0-A4 semantic transfer & KV parity).")
     p_ev.add_argument("--config", type=Path, default=Path("configs/gate_b1.yaml"))
     p_ev.add_argument("--split", type=str, default="val")
     p_ev.add_argument("--train-split", type=str, default="train")
-    p_ev.add_argument("--variant", choices=["b1.1", "b1.1_code", "b1.2"], default="b1.1")
+    p_ev.add_argument("--variant", choices=["b1.1", "b1.1_ordered", "b1.1_code", "b1.2"], default="b1.1")
     p_ev.add_argument("--checkpoint", type=Path, default=None)
     p_ev.add_argument("--clip-mode", choices=["full", "repeat_last", "repeat_first", "shuffle_frames", "reverse_frames"], default="full")
-    p_ev.add_argument("--prompt-mode", choices=["train", "paraphrase", "semantic_transfer", "arbitrary_code"], default="train")
+    p_ev.add_argument("--prompt-mode", choices=["train", "paraphrase", "unit_only", "semantic_transfer", "ordered_code", "arbitrary_code"], default="train")
+    p_ev.add_argument("--template-idx", type=int, default=0)
     p_ev.add_argument("--n-pairs", type=int, default=None)
     p_ev.add_argument("--max-pairs", type=int, default=None)
     p_ev.add_argument("--seed", type=int, default=101)
     p_ev.add_argument("--baselines", action="store_true")
     p_ev.add_argument("--no-vjepa-mlp", action="store_true")
     p_ev.add_argument("--kv-parity", action="store_true")
-    p_ev.add_argument("--kv-parity-n", type=int, default=16)
+    p_ev.add_argument("--kv-parity-pairs", type=int, default=32)
+    p_ev.add_argument("--kv-parity-out", type=Path, default=None)
+    p_ev.add_argument("--strict-kv-parity", action="store_true")
+    p_ev.add_argument("--unit-conflict", action="store_true")
     p_ev.add_argument("--language-regression", action="store_true")
     p_ev.add_argument("--mujoco-replay", action="store_true")
     p_ev.add_argument("--predictions-out", type=Path, default=None)
+    p_ev.add_argument("--obs-predictions-out", type=Path, default=None)
     p_ev.add_argument("--out-dir", type=Path, default=None)
     p_ev.add_argument("--out-json", type=Path, default=None)
     p_ev.set_defaults(func=_cmd_eval_val)
