@@ -327,3 +327,70 @@ De officiële GO-drempels blijven gelden. Deze tabel helpt alleen bij de interpr
 - **Collapse-guard:** gebruikt de officiële uitgang. Een regressie die net rond een rastergrens blijft hangen, kan twee acties afwisselen en zo onder de grens van 95 % blijven. `regression_offset_std_mm` maakt dat zichtbaar.
 - **Controle 1:** de overfitdrempel blijft op classificatie, zoals in v4. De regressiescore wordt ernaast gerapporteerd en de regressie-uitgang moet ook exact herhaalbaar zijn.
 - **Daarna:** ook bij een hoge score blijft het doel in deze taak bijna een vaste verschuiving. De volgende stap is de taak met variabele doelen.
+
+### 9.2 Gate B2-Performance: meting vóór de taal-tegen-code-runs
+
+**Uitgevoerd op 16 december 2026.** Gekozen: P4 met microbatch 8 × 2. Zie `GATE_B2_PERFORMANCE_RESULTATEN.md`.
+
+De benchmark start pas na B2.2-Scale. Hij meet alleen snelheid en geheugen en zegt niets over de kwaliteit van de policy.
+Alle varianten starten met dezelfde gewichten en zien dezelfde beslissingen in dezelfde volgorde.
+
+| Variant | Trainingsstap | Microbatch × accumulatie |
+| --- | --- | --- |
+| P0 | Code uit het B2.2-Scale-archief | 4 × 4 |
+| P1 | Eén gebundelde GPU-uitlezing per update | 4 × 4 |
+| P2 | Zoals P1 | 8 × 2 |
+| P3 | Zoals P1 | 16 × 1 |
+| P4 | Zoals P1, met gedeelde videoverwerking | 4 × 4, 8 × 2 en 16 × 1 |
+| P0 opnieuw | Meet de ruis tussen twee gelijke runs | 4 × 4 |
+
+Elke variant draait 5 opwarmupdates en 20 gemeten updates. Daarna volgt één update met de diagnostiek van de echte training, buiten de
+tijdmeting, omdat die meer geheugen vraagt.
+
+**Geldigheid.** Zonder een geslaagde P0 én "P0 opnieuw" is de benchmark ongeldig. Bij een andere variant telt geheugentekort als uitkomst.
+
+**Tijdwinst.** We kiezen op de voorzichtige winst: de traagste meting van een variant tegenover de snelste P0. Verschillen de P0-metingen meer
+dan 5%, dan meet de benchmark de snelste bruikbare varianten en P0 opnieuw, in omgekeerde volgorde.
+
+**Numerieke controle vooraf, op de getrainde B2.2-Scale-gewichten.** Elke batchindeling wordt over 64 trainingsbeslissingen vergeleken met één
+beslissing per keer, zoals in de officiële evaluatie. De gewichten veranderen daarbij niet.
+
+| Maat | Grens |
+| --- | --- |
+| Verschil in regressie-uitvoer, 95e percentiel | 0,3 mm |
+| Verschil in regressie-uitvoer, maximum | 0,6 mm |
+| Relatief gradiëntverschil, slechtste update | 2% |
+| Cosinusafstand tussen gradiënten, slechtste update | 0,001 |
+| Invloed van een ander doel of een andere video (P4) | 1e-5 op de logits |
+
+De gewone microbatches van P0 wijken in BF16 zelf ook af: in B2.2-Scale gaf batch 4 tegenover batch 1 tot 2,76 mm verschil. Daarom mag een
+variant ook tot 1,5 keer de afwijking van P0 zelf gaan. Voor de isolatie geldt die verruiming niet.
+
+Vóór de metingen draaien de P4-tests met een klein model op de GPU van Colab, in FP32 (grens 1e-4 per parameter) en in BF16 (grens 2% voor de
+hele gradiënt). De eerste poging op 16 december 2026 stopte daar: de test rekende door autocast in BF16, maar gebruikte de FP32-grens. Het gemeten
+verschil was 0,16%. Bij P4 tellen de doelen hun gradiënten voor de gedeelde video in BF16 op, dus P4 wijkt iets meer af dan gewone batches.
+
+**Keuzeregels**, vastgelegd vóór de meting:
+
+- **P1** vervangt P0 als de gewichten niet meer afwijken dan twee keer "P0 opnieuw" en P1 gemiddeld niet meer dan 5% trager is.
+- **P2 of P3** vraagt minstens 10% winst en een geslaagde numerieke controle.
+- **P4** vraagt minstens 20% winst, 5 procentpunt meer dan de snelste bruikbare variant zonder gedeelde video, en geslaagde isolatie.
+- Elke keuze behalve P0 houdt minstens 15% GPU-geheugen vrij.
+- Een complexere variant wint alleen bij minstens 5 procentpunt extra winst. Anders blijft de eenvoudigste.
+- De benchmark doet een voorstel. Alle zes taal-tegen-code-runs krijgen daarna exact dezelfde technische instellingen.
+
+Voor de checkpoints, het bevroren taalmodel en de evaluatie geldt:
+
+- De officiële evaluatie blijft op batchgrootte 1, met een aparte sequentie per beslissing.
+- De volledige SHA-256 van het bevroren taalmodel blijft rond LoRA-injectie, smoke en training, en bij hervatten. Een tussentijds
+  checkpoint mag naar de laatste volledige hash verwijzen als een controlesom op de GPU gelijk is. `audit.json` vermeldt dat als
+  `reference_to_last_full_sha256`. De controlesom mist wijzigingen die elkaar opheffen, zoals twee verwisselde waarden. Wijkt de
+  controlesom af, dan stopt de training en wordt er geen checkpoint geschreven.
+- De benchmark meet hoelang een volledige hash duurt. Daarna beslissen we of elk hervatbaar checkpoint die krijgt.
+- De training stopt vóór de optimizerstap als een loss, voorspelling of gradiënt niet eindig is.
+- Activation checkpointing is geen variant: Hugging Face slaat het over omdat het bevroren taalmodel in eval-modus blijft.
+
+**Gedeelde videoverwerking (P4).** Het taalmodel verwerkt elke video één keer. Daarachter staan alle doelen van die geschiedenis als
+aparte takken: `[PREFIX] [VIDEO] [DOEL 1] [ACTION_QUERY] [DOEL 2] [ACTION_QUERY]`. Een attentiemasker zorgt dat een doel alleen de
+video en zichzelf ziet. Wiskundig is dat dezelfde berekening als aparte sequenties; afrondingsverschillen blijven mogelijk.
+De optie `training.shared_visual_prefix` staat standaard uit en geldt alleen voor de training en Control 1-updates.

@@ -597,7 +597,7 @@ def test_dynamic_cu_budget_guard_and_watchdog() -> None:
 
 # ── 4. PyTorch + Tiny-Qwen3 Dual-Stream, Gradient, Padding & Resume Tests ───
 
-def _build_tiny_qwen3_policy(b2_cfg: dict[str, Any], ds_cfg: dict[str, Any], *, d_vis: int = 16, init_seed: int = 101):
+def _build_tiny_qwen3_policy(b2_cfg: dict[str, Any], ds_cfg: dict[str, Any], *, d_vis: int = 16, init_seed: int = 101, device: str = "cpu"):
     import torch
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
@@ -628,7 +628,7 @@ def _build_tiny_qwen3_policy(b2_cfg: dict[str, Any], ds_cfg: dict[str, Any], *, 
         small_b2,
         small_ds,
         d_vis=d_vis,
-        device="cpu",
+        device=device,
         llm_override=llm,
         tokenizer_override=tok,
         init_seed=init_seed,
@@ -981,6 +981,26 @@ def test_resume_across_epoch_boundary_and_control1_smoke(tmp_path: Path) -> None
     cmp = compare_prediction_batches(p_full, p_res, min_argmax_match=1.0, max_success_diff_pp=0.0)
     assert cmp["argmax_match_rate"] == 1.0
     assert cmp["max_logit_diff"] < 1e-5
+
+    # Resuming with another frozen LLM must be refused, even though all trainable weights load fine.
+    other_llm = _fresh_tiny_llm()
+    with torch.no_grad():
+        other_llm.model.layers[0].mlp.up_proj.weight[0, 0] += 1.0
+    with pytest.raises(RuntimeError, match="frozen LLM weights differ"):
+        train_b2_policy(
+            small_b2,
+            small_ds,
+            run_dir=dir_resumed,
+            run_smoke_first=False,
+            resume=True,
+            device="cpu",
+            llm_override=other_llm,
+            tokenizer_override=tok,
+            train_labels_override=tr_labels,
+            val_labels_override=va_labels,
+            train_feats_override=(tr_feats, meta_tr),
+            val_feats_override=(va_feats, meta_va),
+        )
 
 
 @pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
@@ -2391,3 +2411,472 @@ def test_runner_refits_baselines_on_1000_pairs_before_training(
         assert baseline_path.endswith("baselines_val_p1000_s101.json")
     finally:
         shutil.rmtree(repo_root / "runs" / "b2" / "train" / run_name, ignore_errors=True)
+
+
+def _tiny_lora_setup(*, n_roots: int = 12, device: str = "cpu") -> tuple[Any, dict[str, Any], list[dict[str, Any]], dict[str, np.ndarray]]:
+    """Tiny B2.2-Scale policy with motor-LoRA and data that includes unsolvable decisions."""
+    b2_cfg, ds_cfg = load_b2_config("configs/gate_b2_2_scale.yaml")
+    b2_cfg = json.loads(json.dumps(b2_cfg))
+    b2_cfg["model"]["motor_lora"].update({"layers": [0, 1], "r": 4, "alpha": 8})
+    policy, small_b2, _ = _build_tiny_qwen3_policy(b2_cfg, ds_cfg, init_seed=9, device=device)
+    labels = _make_synthetic_labels(n_roots, split="train", unsolvable_every=3)
+    rng = np.random.default_rng(1)
+    feats = {r["history_id"]: rng.standard_normal((2, 2, 2, 16)).astype(np.float32) for r in labels}
+    return policy, small_b2, labels, feats
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_bundled_readback_matches_direct_computation() -> None:
+    """The single GPU read-back must report the same numbers as reading every value separately."""
+    import torch
+
+    from embodied_rl.b2.train import _build_warmup_cosine_scheduler, _step_one_update_plan, build_b2_update_stream
+
+    policy, cfg, labels, feats = _tiny_lora_setup()
+    plan = build_b2_update_stream(labels, cfg, sampler_seed=101, total_updates=1)[0][0]
+    assert 0 < plan.n_valid_decisions < 16, "The test needs partly masked microbatches"
+
+    policy.train_mode()
+    n_correct, abs_errors = 0, []
+    with torch.no_grad():
+        for mb in plan.microbatches:
+            out = policy.forward_motor(
+                torch.from_numpy(np.stack([feats[s.history_id] for s in mb])), [s.instruction for s in mb]
+            )
+            for i, s in enumerate(mb):
+                if s.is_solvable:
+                    n_correct += int(s.action_success[int(out.logits[i].argmax())])
+                    target = np.mean([o for o, ok in zip(s.action_offsets_mm, s.action_success, strict=True) if ok])
+                    abs_errors.append(abs(float(out.offset_norm_pred[i]) * 144.0 - target))
+
+    optimizer = torch.optim.AdamW(policy.parameter_groups())
+    stats = _step_one_update_plan(
+        policy,
+        plan,
+        feats,
+        offset_scale_mm=144.0,
+        offset_weight=0.5,
+        smooth_l1_beta=0.1,
+        optimizer=optimizer,
+        scheduler=_build_warmup_cosine_scheduler(optimizer, total_updates=10, warmup_updates=2),
+        grad_clip=1e9,  # No clipping, so `p.grad` still holds the gradients that were measured.
+    )
+
+    def norm(params: Any) -> float:
+        return math.sqrt(sum(float((p.grad.float() ** 2).sum()) for p in params))
+
+    lora = list(policy.motor_lora_modules.values())
+    assert stats["train_acc"] == n_correct / plan.n_valid_decisions
+    assert stats["regression_mae_mm"] == pytest.approx(np.mean(abs_errors), rel=1e-4)
+    assert stats["proj_grad_norm"] == norm(policy.projector.parameters())
+    assert stats["action_token_grad_norm"] == norm(policy.motor_tokens.parameters())
+    assert stats["motor_encoder_grad_norm"] == norm(policy.motor_encoder.parameters())
+    assert stats["action_decoder_grad_norm"] == norm(policy.action_decoder.parameters())
+    assert stats["motor_lora_a_grad_norm"] == norm(m.lora_A for m in lora)
+    assert stats["motor_lora_b_grad_norm"] == norm(m.lora_B for m in lora) > 0.0
+    assert stats["total_grad_norm"] == pytest.approx(
+        norm(p for g in optimizer.param_groups for p in g["params"]), rel=1e-5
+    )
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_non_finite_gradient_stops_before_the_weights_change() -> None:
+    import torch
+
+    from embodied_rl.b2.train import _build_warmup_cosine_scheduler, _step_one_update_plan, build_b2_update_stream
+
+    policy, cfg, labels, feats = _tiny_lora_setup()
+    plan = build_b2_update_stream(labels, cfg, sampler_seed=101, total_updates=1)[0][0]
+    solvable = next(s for mb in plan.microbatches for s in mb if s.is_solvable)
+    feats[solvable.history_id] = np.full_like(feats[solvable.history_id], np.nan)
+    before = (policy.compute_trainable_weight_digest(), policy.compute_motor_lora_weight_digest())
+    optimizer = torch.optim.AdamW(policy.parameter_groups())
+    with pytest.raises(RuntimeError, match="Non-finite training statistics"):
+        _step_one_update_plan(
+            policy,
+            plan,
+            feats,
+            offset_scale_mm=144.0,
+            offset_weight=0.5,
+            smooth_l1_beta=0.1,
+            optimizer=optimizer,
+            scheduler=_build_warmup_cosine_scheduler(optimizer, total_updates=10, warmup_updates=2),
+            grad_clip=1.0,
+        )
+    assert (policy.compute_trainable_weight_digest(), policy.compute_motor_lora_weight_digest()) == before
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_infinite_loss_with_finite_gradients_stops_before_the_weights_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    from embodied_rl.b2 import train as b2_train
+
+    policy, cfg, labels, feats = _tiny_lora_setup()
+    plan = b2_train.build_b2_update_stream(labels, cfg, sampler_seed=101, total_updates=1)[0][0]
+    original_losses = b2_train.compute_b2_decision_losses
+
+    def _infinite_loss(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        losses = original_losses(*args, **kwargs)
+        losses["loss_total_per_item"] = losses["loss_total_per_item"] + math.inf  # a constant, so gradients stay finite
+        return losses
+
+    monkeypatch.setattr(b2_train, "compute_b2_decision_losses", _infinite_loss)
+    before = (policy.compute_trainable_weight_digest(), policy.compute_motor_lora_weight_digest())
+    optimizer = torch.optim.AdamW(policy.parameter_groups())
+    with pytest.raises(RuntimeError, match="loss=inf, grad_norm=[0-9]"):
+        b2_train._step_one_update_plan(
+            policy,
+            plan,
+            feats,
+            offset_scale_mm=144.0,
+            offset_weight=0.5,
+            smooth_l1_beta=0.1,
+            optimizer=optimizer,
+            scheduler=b2_train._build_warmup_cosine_scheduler(optimizer, total_updates=10, warmup_updates=2),
+            grad_clip=1.0,
+        )
+    assert (policy.compute_trainable_weight_digest(), policy.compute_motor_lora_weight_digest()) == before
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_checkpoint_refers_to_last_full_digest_and_refuses_changed_llm_weights(tmp_path: Path) -> None:
+    import torch
+
+    policy, *_ = _tiny_lora_setup()
+    first = policy.save_checkpoint(tmp_path / "first")
+    assert first["frozen_llm_weight_digest_source"] == "full_sha256"
+    second = policy.save_checkpoint(tmp_path / "second")
+    assert second["frozen_llm_weight_digest_source"] == "reference_to_last_full_sha256"
+    assert second["frozen_llm_weight_digest"] == first["frozen_llm_weight_digest"]
+
+    frozen = next(p for nm, p in policy.llm.named_parameters() if not nm.endswith((".lora_A", ".lora_B")))
+    with torch.no_grad():
+        frozen.view(-1)[0] += 1e-3
+    with pytest.raises(RuntimeError, match="Frozen LLM weights changed"):
+        policy.save_checkpoint(tmp_path / "changed")
+    assert not (tmp_path / "changed").exists()
+
+
+def _has_cuda() -> bool:
+    if not HAS_TORCH:
+        return False
+    import torch
+
+    return torch.cuda.is_available()
+
+
+def _load_benchmark_module() -> Any:
+    spec = importlib.util.spec_from_file_location("benchmark_b2_throughput", Path("scripts/benchmark_b2_throughput.py"))
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_tiny_benchmark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    out_of_memory: tuple[str, ...] = (),
+    seconds: dict[str, list[float]] | None = None,
+) -> dict[str, Any]:
+    """Run the benchmark on a tiny model. Chosen variants run out of memory or get a fixed time per update."""
+    import torch
+
+    from embodied_rl.b2 import train as b2_train
+
+    bench = _load_benchmark_module()
+    policy, cfg, labels, feats = _tiny_lora_setup()
+    with torch.no_grad():
+        for module in policy.motor_lora_modules.values():
+            module.lora_B.fill_(0.02)
+    policy.save_checkpoint(tmp_path / "trained")
+    original_run = bench.run_variant
+
+    def _run_variant(model: Any, variant: Any, *args: Any, **kwargs: Any) -> Any:
+        if variant.name in out_of_memory:
+            raise torch.cuda.OutOfMemoryError("test")
+        result, weights = original_run(model, variant, *args, **kwargs)
+        if seconds is not None:
+            result["mean_update_seconds"] = seconds[variant.name].pop(0)
+        return result, weights
+
+    monkeypatch.setattr(bench, "run_variant", _run_variant)
+    return bench.run_benchmark(
+        policy,
+        bench.load_reference_train_module(Path(b2_train.__file__)),
+        labels,
+        feats,
+        cfg,
+        out_json=tmp_path / "benchmark.json",
+        trained_checkpoint=tmp_path / "trained",
+        warmup_updates=1,
+        measured_updates=2,
+        numeric_plans=2,
+    )
+
+
+_STEADY_SECONDS = {
+    "P0_scale_code": [2.0],
+    "P1_bundled_readback": [1.9],
+    "P2_micro_batch_8": [1.6],
+    "P3_micro_batch_16": [1.58],
+    "P4_shared_video_micro_batch_4": [1.5],
+    "P4_shared_video_micro_batch_8": [1.2],
+    "P4_shared_video_micro_batch_16": [1.19],
+    "P0_repeat": [2.02],
+}
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_benchmark_starts_every_variant_equally_and_survives_failed_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed = ("P3_micro_batch_16", "P4_shared_video_micro_batch_16")
+    _run_tiny_benchmark(
+        tmp_path, monkeypatch, out_of_memory=failed, seconds={k: [*v] for k, v in _STEADY_SECONDS.items()}
+    )
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    results = report["variants"]
+    assert report["complete"] is report["valid_for_selection"] is True
+    assert report["goal_isolation"]["passed"] is True
+    assert all(d["passed"] and d["max_relative_grad_diff"] < 1e-4 for d in report["numeric_deviation"].values())
+    for name in failed:
+        assert results[name]["status"] == "out_of_memory"
+        assert report["rejected_because"][name] == ["out_of_memory"]
+    for name in ("P1_bundled_readback", "P0_repeat"):  # P0_repeat runs after the failed variants
+        assert results[name]["relative_weight_diff"] == results[name]["max_abs_loss_diff"] == 0.0
+    for name in ("P2_micro_batch_8", "P4_shared_video_micro_batch_4", "P4_shared_video_micro_batch_8"):
+        assert results[name]["max_abs_loss_diff"] < 1e-4
+    assert len(results["P2_micro_batch_8"]["update_seconds"]) == 3
+    assert report["selected"] == "P4_shared_video_micro_batch_8"
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+@pytest.mark.parametrize(
+    ("failed", "n_variants_run"),
+    [(("P0_scale_code",), 1), (("P0_repeat",), 8), (tuple(_STEADY_SECONDS), 1)],
+)
+def test_benchmark_without_both_p0_runs_is_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: tuple[str, ...], n_variants_run: int
+) -> None:
+    with pytest.raises(RuntimeError, match="not valid"):
+        _run_tiny_benchmark(tmp_path, monkeypatch, out_of_memory=failed)
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert report["complete"] is report["valid_for_selection"] is False
+    assert len(report["variants"]) == n_variants_run
+    assert "selected" not in report
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_benchmark_measures_again_when_the_p0_runs_differ_too_much(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra's example: a slow first P0 run makes P2 look 11% faster, while it is only 3% faster than the second."""
+    seconds = {k: [2.0, 2.0] for k in _STEADY_SECONDS}
+    seconds["P1_bundled_readback"] = [1.9]
+    seconds["P2_micro_batch_8"] = [1.78, 1.78]
+    seconds["P0_scale_code"] = [2.0, 1.85]
+    seconds["P0_repeat"] = [1.84]
+    report = _run_tiny_benchmark(tmp_path, monkeypatch, seconds=seconds)
+    runs = report["mean_update_seconds_per_run"]
+    assert runs["P0_scale_code"] == [2.0, 1.84, 1.85]
+    assert runs["P2_micro_batch_8"] == [1.78, 1.78]
+    assert sorted(len(r) for r in runs.values()) == [1, 1, 1, 1, 2, 2, 3]  # fastest of each kind, and P0
+    gain = report["time_gains"]["P2_micro_batch_8"]
+    assert gain["vs_each_p0"][0] == pytest.approx(0.11)
+    assert gain["conservative"] == pytest.approx(1 - 1.78 / 1.84)
+    assert report["selected"] == "P1_bundled_readback"
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch required")
+@pytest.mark.parametrize(
+    ("p1", "p2", "p3", "p4", "expected"),
+    [  # The examples of the reviewer. `None`: out of memory or failed a check.
+        (0.05, 0.17, 0.19, 0.21, "P2_micro_batch_8"),
+        (0.04, 0.18, None, 0.36, "P4_shared_video_micro_batch_8"),
+        (0.08, 0.19, 0.31, 0.32, "P3_micro_batch_16"),
+        (0.03, 0.08, None, 0.17, "P1_bundled_readback"),
+        (0.06, 0.21, 0.26, None, "P3_micro_batch_16"),
+        (None, 0.08, None, None, "P0_scale_code"),
+    ],
+)
+def test_selection_rule_follows_the_registered_examples(
+    p1: float | None, p2: float | None, p3: float | None, p4: float | None, expected: str
+) -> None:
+    from embodied_rl.b2.throughput import select_variant
+
+    names = ("P1_bundled_readback", "P2_micro_batch_8", "P3_micro_batch_16", "P4_shared_video_micro_batch_8")
+    gains = {name: gain for name, gain in zip(names, (p1, p2, p3, p4), strict=True) if gain is not None}
+    assert select_variant(gains, set(gains)) == expected
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch required")
+def test_rejection_reasons_cover_memory_numbers_and_isolation() -> None:
+    from embodied_rl.b2.throughput import VARIANTS, rejection_reasons
+
+    def reasons(*, free: float = 0.4, p1_diff: float = 0.0, numeric_ok: bool = True, isolated: bool = True) -> dict[str, Any]:
+        variants = {
+            v.name: {"status": "ok", "free_memory_fraction": free, "relative_weight_diff": 0.0} for v in VARIANTS
+        }
+        variants["P1_bundled_readback"]["relative_weight_diff"] = p1_diff
+        numeric = {v.name: {"passed": numeric_ok} for v in VARIANTS}
+        gains = {v.name: {"vs_mean_p0": 0.1} for v in VARIANTS}
+        return rejection_reasons(variants, numeric, {"passed": isolated}, gains)
+
+    assert not any(reasons().values())
+    assert all(r == ["too_little_free_memory"] for r in reasons(free=0.1).values())
+    assert reasons(p1_diff=1e-6)["P1_bundled_readback"] == ["deviates_more_than_p0_repeat"]
+    rejected = {name for name, found in reasons(numeric_ok=False).items() if found}
+    assert rejected == {v.name for v in VARIANTS if v.name[:2] in ("P2", "P3", "P4")}
+    rejected = {name for name, found in reasons(isolated=False).items() if found}
+    assert rejected == {v.name for v in VARIANTS if v.shared_visual_prefix}
+
+
+# The Colab benchmark runs the "cuda" versions on its own GPU and library versions before it measures anything.
+on_cpu_and_cuda = pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _has_cuda(), reason="Needs a CUDA GPU"))],
+)
+
+
+def _set_llm_precision(policy: Any, precision: str) -> None:
+    """The policy always uses BF16 on CUDA and FP32 on the CPU, so a test must choose the precision itself."""
+    import torch
+
+    policy._llm_autocast_ctx = lambda: torch.autocast(policy.device, dtype=torch.bfloat16, enabled=precision == "bf16")
+
+
+def _shared_prefix_inputs(
+    cfg: dict[str, Any], feats: dict[str, np.ndarray]
+) -> tuple[Any, list[str], list[int]]:
+    """Three videos with 4, 2 and 1 instructions of different lengths, in mixed order."""
+    import torch
+
+    videos = torch.from_numpy(np.stack(list(feats.values())[:3]))
+    texts = [
+        format_b2_goal_instruction(cfg, goal, prompt_mode="train", template_idx=t)
+        for t in (0, 1)
+        for goal in ("upper", "lower")
+    ]
+    instructions = [texts[0], texts[1], texts[2] + " Do it now please.", texts[3], "Push up.", texts[1], texts[0]]
+    return videos, instructions, [0, 1, 0, 0, 2, 1, 0]
+
+
+@on_cpu_and_cuda
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_shared_visual_prefix_matches_separate_sequences(precision: str, device: str) -> None:
+    """Outputs and gradients must equal those of one separate sequence per decision.
+
+    FP32 proves that the mask and the positions are right. In BF16 the two goals add up their gradients for the shared
+    video in low precision, so there the registered 2% limit for the whole gradient applies.
+    """
+    import torch
+
+    from embodied_rl.b2.throughput import NUMERIC_LIMITS
+
+    policy, cfg, _, feats = _tiny_lora_setup(device=device)
+    _set_llm_precision(policy, precision)
+    with torch.no_grad():  # LoRA starts at zero; give it an effect so its gradients are tested as well
+        for module in policy.motor_lora_modules.values():
+            module.lora_B.copy_(0.05 * torch.randn(module.lora_B.shape, generator=torch.Generator().manual_seed(3)))
+    videos, instructions, history_index = _shared_prefix_inputs(cfg, feats)
+    params = [p for g in policy.parameter_groups() for p in g["params"]]
+    policy.train_mode()
+
+    def run(shared: bool) -> tuple[Any, Any, list[Any]]:
+        policy_kwargs = {"history_index": history_index} if shared else {}
+        out = policy.forward_motor(videos if shared else videos[history_index], instructions, **policy_kwargs)
+        weights = torch.arange(1, out.logits.numel() + 1, device=device).reshape_as(out.logits) / out.logits.numel()
+        loss = (out.logits * weights).sum() + out.offset_norm_pred.square().sum()
+        return out.logits, out.offset_norm_pred, list(torch.autograd.grad(loss, params))
+
+    logits, offsets, grads = run(shared=False)
+    shared_logits, shared_offsets, shared_grads = run(shared=True)
+    assert all(float(grad.norm()) > 0.0 for grad in grads)
+    if precision == "bf16":
+        flat, shared_flat = (torch.cat([g.flatten() for g in gs]) for gs in (grads, shared_grads))
+        assert float((shared_flat - flat).norm() / flat.norm()) < NUMERIC_LIMITS["max_relative_grad_diff"]
+        return
+    torch.testing.assert_close(shared_logits, logits, rtol=0, atol=1e-5)
+    torch.testing.assert_close(shared_offsets, offsets, rtol=0, atol=1e-5)
+    for shared_grad, grad in zip(shared_grads, grads, strict=True):
+        assert float((shared_grad - grad).norm() / grad.norm()) < 1e-4
+
+
+@on_cpu_and_cuda
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_shared_visual_prefix_never_leaks_between_goals_or_videos(device: str) -> None:
+    import torch
+
+    policy, cfg, _, feats = _tiny_lora_setup(device=device)
+    videos, instructions, history_index = _shared_prefix_inputs(cfg, feats)
+    policy.eval_mode()
+    with torch.no_grad():
+        before = policy.forward_motor(videos, instructions, history_index=history_index).logits
+        changed_text = [*instructions]
+        words = changed_text[0].split()
+        changed_text[0] = " ".join(["Pull", *words[1:]])  # first instruction of video 0, same length
+        after_text = policy.forward_motor(videos, changed_text, history_index=history_index).logits
+        changed_videos = videos.clone()
+        changed_videos[1] = videos[2]
+        after_video = policy.forward_motor(changed_videos, instructions, history_index=history_index).logits
+
+    changed_by_text = ((after_text - before).abs().amax(dim=1) > 1e-5).tolist()
+    changed_by_video = ((after_video - before).abs().amax(dim=1) > 1e-5).tolist()
+    assert changed_by_text == [i == 0 for i in range(len(instructions))]
+    assert changed_by_video == [h == 1 for h in history_index]
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_shared_visual_prefix_rejects_wrong_index_and_attention() -> None:
+    policy, cfg, _, feats = _tiny_lora_setup()
+    videos, instructions, history_index = _shared_prefix_inputs(cfg, feats)
+    for wrong in (history_index[:-1], [0] * len(instructions), [0, 1, 0, 0, 3, 1, 0]):
+        with pytest.raises(ValueError, match="history_index"):
+            policy.forward_motor(videos, instructions, history_index=wrong)
+    policy.llm.config._attn_implementation = "eager"
+    with pytest.raises(ValueError, match="only SDPA"):
+        policy.forward_motor(videos, instructions, history_index=history_index)
+
+
+@pytest.mark.skipif(not (HAS_TORCH and HAS_TRANSFORMERS), reason="PyTorch + Transformers required")
+def test_training_with_shared_visual_prefix_follows_the_normal_training() -> None:
+    import torch
+
+    from embodied_rl.b2.train import _build_warmup_cosine_scheduler, _step_one_update_plan, build_b2_update_stream
+
+    losses: dict[bool, list[float]] = {}
+    llm_tokens: dict[bool, int] = {}
+    for shared in (False, True):
+        policy, cfg, labels, feats = _tiny_lora_setup()
+        plans, _ = build_b2_update_stream(labels, cfg, sampler_seed=101, total_updates=5)
+        token_counts: list[int] = []
+        policy.llm.get_decoder().register_forward_pre_hook(
+            lambda _m, _a, kw, counts=token_counts: counts.append(kw["inputs_embeds"].shape[:2].numel()), with_kwargs=True
+        )
+        optimizer = torch.optim.AdamW(policy.parameter_groups())
+        scheduler = _build_warmup_cosine_scheduler(optimizer, total_updates=5, warmup_updates=1)
+        policy.train_mode()
+        losses[shared] = [
+            _step_one_update_plan(
+                policy,
+                plan,
+                feats,
+                offset_scale_mm=144.0,
+                offset_weight=0.5,
+                smooth_l1_beta=0.1,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                grad_clip=1.0,
+                shared_visual_prefix=shared,
+            )["loss_total"]
+            for plan in plans
+        ]
+        llm_tokens[shared] = sum(token_counts)
+    assert losses[True] == pytest.approx(losses[False], abs=1e-4)
+    assert losses[True][-1] != losses[True][0]
+    assert llm_tokens[True] < llm_tokens[False]

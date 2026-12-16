@@ -375,6 +375,29 @@ def _extract_tar_safe(tar_path: Path, dst_dir: Path) -> None:
             tf.extractall(dst_dir)
 
 
+def restore_dataset_from_drive(
+    drive_ds_dir: Path, ds_dir: Path, *, splits: tuple[str, ...], clip_mode: str
+) -> None:
+    """Restore the authoritative splits and their V-JEPA 2.1 caches from Drive (no re-encoding on the GPU)."""
+    for sp in splits:
+        tar_p = drive_ds_dir / f"splits_{sp}.tar"
+        if not tar_p.exists():
+            raise FileNotFoundError(f"Missing authoritative split archive on Drive: {tar_p}")
+        if not (ds_dir / "splits" / sp / "labels.jsonl").exists():
+            _extract_tar_safe(tar_p, ds_dir / "splits")
+
+    drive_feat_dir = drive_ds_dir / "features"
+    if not drive_feat_dir.exists():
+        raise FileNotFoundError(f"Missing Drive V-JEPA feature caches: {drive_feat_dir}")
+    for fdir in sorted(drive_feat_dir.iterdir()):
+        if fdir.is_dir() and (fdir / "index.json").exists():
+            meta = json.loads((fdir / "index.json").read_text(encoding="utf-8"))
+            if meta.get("clip_mode") == clip_mode and meta.get("split") in splits:
+                target = ds_dir / "features" / fdir.name
+                if not (target / "index.json").exists():
+                    shutil.copytree(fdir, target, dirs_exist_ok=True)
+
+
 def main() -> int:
     # Start monotonic timer & stdlib-only context BEFORE any third-party/project imports (P0.7 + P0.8)
     t0 = time.monotonic()
@@ -528,27 +551,12 @@ def main() -> int:
 
         # 6. Restore authoritative 932a8ea02942 splits & `full` V-JEPA 2.1 caches from Drive (0 CU re-encoding!)
         ds_dir = get_dataset_dir(ds_cfg)
-        ds_hash = ds_dir.name
-        drive_ds_dir = drive_cache / "data_b1" / ds_hash
-        for sp in ("train", "val"):
-            tar_p = drive_ds_dir / f"splits_{sp}.tar"
-            if not tar_p.exists():
-                raise FileNotFoundError(f"Missing authoritative split archive on Drive: {tar_p}")
-            dst_sp = ds_dir / "splits" / sp
-            if not (dst_sp / "labels.jsonl").exists():
-                _extract_tar_safe(tar_p, ds_dir / "splits")
-
-        drive_feat_dir = drive_ds_dir / "features"
-        local_feat_dir = ds_dir / "features"
-        if not drive_feat_dir.exists():
-            raise FileNotFoundError(f"Missing Drive V-JEPA feature caches: {drive_feat_dir}")
-        for fdir in sorted(drive_feat_dir.iterdir()):
-            if fdir.is_dir() and (fdir / "index.json").exists():
-                meta = json.loads((fdir / "index.json").read_text(encoding="utf-8"))
-                if meta.get("clip_mode") == b2_cfg["training"].get("clip_mode", "full") and meta.get("split") in ("train", "val"):
-                    target = local_feat_dir / fdir.name
-                    if not (target / "index.json").exists():
-                        shutil.copytree(fdir, target, dirs_exist_ok=True)
+        restore_dataset_from_drive(
+            drive_cache / "data_b1" / ds_dir.name,
+            ds_dir,
+            splits=("train", "val"),
+            clip_mode=b2_cfg["training"].get("clip_mode", "full"),
+        )
         status["stages_completed"].append("drive_restore")
 
         # 7. Canonical split verification (incl. action_success_matrix_sha256)

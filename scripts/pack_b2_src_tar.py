@@ -36,6 +36,8 @@ INCLUDE_PATHS: tuple[str, ...] = (
     "scripts/gate_b2.py",
     "scripts/compare_b2_runs.py",
     "scripts/colab_b2_train_job.py",
+    "scripts/benchmark_b2_throughput.py",
+    "scripts/colab_b2_benchmark_job.py",
     "scripts/pack_b2_src_tar.py",
     "tests/test_b2_policy.py",
     "src/embodied_rl",
@@ -48,13 +50,15 @@ def _should_exclude(path: Path) -> bool:
     return any(part in EXCLUDE_PARTS for part in path.parts) or path.suffix in (".pyc", ".pyo")
 
 
-def pack_b2_archive(repo_root: Path, out_tar: Path) -> dict[str, object]:
+def pack_b2_archive(
+    repo_root: Path, out_tar: Path, *, include_paths: tuple[str, ...] = INCLUDE_PATHS
+) -> dict[str, object]:
     repo_root = repo_root.resolve()
     out_tar = out_tar.resolve()
     out_tar.parent.mkdir(parents=True, exist_ok=True)
 
     files_to_add: list[Path] = []
-    for rel in INCLUDE_PATHS:
+    for rel in include_paths:
         p = repo_root / rel
         if not p.exists():
             raise FileNotFoundError(f"Required Gate B2 archive path missing: {p}")
@@ -91,11 +95,13 @@ def pack_b2_archive(repo_root: Path, out_tar: Path) -> dict[str, object]:
         "size_bytes": out_tar.stat().st_size,
         "n_files": len(files_to_add),
         "sha256": h.hexdigest(),
-        "included_top_paths": list(INCLUDE_PATHS),
+        "included_top_paths": list(include_paths),
     }
 
 
-def verify_archive_in_empty_tempdir(out_tar: Path, *, extra_pythonpath: str = "") -> dict[str, object]:
+def verify_archive_in_empty_tempdir(
+    out_tar: Path, *, extra_pythonpath: str = "", tests: tuple[str, ...] = ("tests/test_b2_policy.py",)
+) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="b2_tar_verify_") as tmp:
         tmp_p = Path(tmp)
         with tarfile.open(out_tar, "r:gz") as tf:
@@ -109,7 +115,7 @@ def verify_archive_in_empty_tempdir(out_tar: Path, *, extra_pythonpath: str = ""
             pp = f"{pp}:{extra_pythonpath}"
         env["PYTHONPATH"] = pp
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "tests/test_b2_policy.py"],
+            [sys.executable, "-m", "pytest", "-q", *tests],
             cwd=str(tmp_p),
             env=env,
             capture_output=True,

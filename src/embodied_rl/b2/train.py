@@ -64,6 +64,7 @@ class B2DecisionSample:
     action_offsets_mm: tuple[int, ...]
     action_success: tuple[bool, ...]
     is_solvable: bool
+    offset_target_mm: float | None = None  # None: the mean of the winning offsets.
 
 
 @dataclass(frozen=True)
@@ -233,6 +234,7 @@ def compute_b2_decision_losses(
     offset_scale_mm: float = 144.0,
     offset_weight: float = 0.5,
     smooth_l1_beta: float = 0.1,
+    offset_targets_mm=None,
 ) -> dict[str, Any]:
     """Compute per-decision masked soft-target listwise CE + auxiliary SmoothL1 offset regression.
 
@@ -258,8 +260,11 @@ def compute_b2_decision_losses(
     ce_raw = -(q_target * log_probs).sum(dim=-1)
     ce_masked = torch.where(valid_mask, ce_raw, torch.zeros_like(ce_raw))
 
-    # Auxiliary continuous offset regression toward mean winning offset / 144.0
-    mu_star_mm = (succ_f * offs_t.unsqueeze(0)).sum(dim=-1) / safe_denom
+    # Auxiliary continuous offset regression toward mean winning offset / 144.0, or toward the given targets
+    if offset_targets_mm is None:
+        mu_star_mm = (succ_f * offs_t.unsqueeze(0)).sum(dim=-1) / safe_denom
+    else:
+        mu_star_mm = torch.as_tensor(offset_targets_mm, device=logits_f.device, dtype=torch.float32)
     mu_star_norm = mu_star_mm / float(offset_scale_mm)
     reg_raw = F.smooth_l1_loss(reg_f, mu_star_norm, beta=float(smooth_l1_beta), reduction="none")
     reg_masked = torch.where(valid_mask, reg_raw, torch.zeros_like(reg_raw))
@@ -270,7 +275,7 @@ def compute_b2_decision_losses(
         "loss_offset_per_item": reg_masked,
         "loss_total_per_item": total_masked,
         "valid_mask": valid_mask,
-        "n_valid": int(valid_mask.sum().item()),
+        "n_valid": valid_mask.sum(),
         "mu_star_mm": mu_star_mm,
     }
 
@@ -294,26 +299,15 @@ def _build_warmup_cosine_scheduler(optimizer, *, total_updates: int, warmup_upda
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
 
-def _grad_norm_of_module(module) -> float:
-    import torch
-
-    sq = 0.0
-    for p in module.parameters():
-        if p.requires_grad and p.grad is not None:
-            g = p.grad.detach().float()
-            sq += float(torch.sum(g * g).item())
-    return math.sqrt(sq)
+def _squared_grad_sums(params: Any) -> list[Any]:
+    """Return one squared gradient sum per parameter as GPU scalars, so they can be read back in one transfer."""
+    grads = [p.grad.detach().float() for p in params if p.requires_grad and p.grad is not None]
+    return [(g * g).sum() for g in grads]
 
 
-def _grad_norm_of_params(params: list[Any]) -> float:
-    import torch
-
-    sq = 0.0
-    for p in params:
-        if p.requires_grad and p.grad is not None:
-            g = p.grad.detach().float()
-            sq += float(torch.sum(g * g).item())
-    return math.sqrt(sq)
+def _sum_valid(per_item: Any, valid_mask: Any, *, all_valid: bool) -> Any:
+    """Sum the valid decisions. Boolean indexing forces a GPU sync, so skip it when every decision is valid."""
+    return per_item.sum() if all_valid else per_item[valid_mask].sum()
 
 
 def _snapshot_group_weights(optimizer: Any) -> dict[str, list[Any]]:
@@ -342,6 +336,33 @@ def _compute_relative_param_updates(optimizer: Any, before: dict[str, list[Any]]
     return out
 
 
+def read_peak_gpu_memory_gb() -> dict[str, float | None]:
+    """Peak GPU memory since the last `reset_peak_memory_stats()` (None without CUDA)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return {"gpu_peak_allocated_gb": None, "gpu_peak_reserved_gb": None}
+    return {
+        "gpu_peak_allocated_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
+        "gpu_peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 3),
+    }
+
+
+def build_video_batch(
+    decisions: tuple[B2DecisionSample, ...], feats: dict[str, np.ndarray], *, shared_visual_prefix: bool
+) -> tuple[Any, list[int] | None]:
+    """Stack the videos of a microbatch: one per decision, or one per history plus the index of each decision."""
+    import torch
+
+    history_ids = [s.history_id for s in decisions]
+    history_index: list[int] | None = None
+    if shared_visual_prefix:
+        unique_ids = list(dict.fromkeys(history_ids))
+        history_index = [unique_ids.index(hid) for hid in history_ids]
+        history_ids = unique_ids
+    return torch.from_numpy(np.stack([feats[hid] for hid in history_ids], axis=0)), history_index
+
+
 def _step_one_update_plan(
     model: GateB2QwenPolicy,
     plan: B2UpdatePlan,
@@ -356,6 +377,8 @@ def _step_one_update_plan(
     measure_loss_grad_balance: bool = False,
     measure_relative_updates: bool = False,
     measure_visual_rms: bool = False,
+    shared_visual_prefix: bool = False,
+    return_decisions: bool = False,
 ) -> dict[str, Any]:
     """Execute one optimizer update with exact P0.4 valid-decision loss normalization (`sum / n_valid_update`)."""
     import torch
@@ -374,11 +397,8 @@ def _step_one_update_plan(
 
     optimizer.zero_grad(set_to_none=True)
     n_valid_tot = float(plan.n_valid_decisions)
-    sum_ce = 0.0
-    sum_reg = 0.0
-    sum_tot = 0.0
-    n_correct_valid = 0
-    reg_abs_errs: list[float] = []
+    # Filled on the GPU and read back once per update, right before `optimizer.step()`.
+    microbatch_stats: list[tuple[tuple[B2DecisionSample, ...], Any]] = []
     action_enc_grad_norm: float | None = None
     offset_enc_grad_norm: float | None = None
     visual_emb_rms: float | None = None
@@ -399,16 +419,21 @@ def _step_one_update_plan(
         mb_valid = sum(1 for s in mb if s.is_solvable)
         if mb_valid == 0:
             continue
-        vis_np = np.stack([feats[s.history_id] for s in mb], axis=0)
-        vis_t = torch.from_numpy(vis_np)
+        vis_t, history_index = build_video_batch(mb, feats, shared_visual_prefix=shared_visual_prefix)
         instrs = [s.instruction for s in mb]
         succ_t = torch.tensor(
             [[1.0 if b else 0.0 for b in s.action_success] for s in mb],
             dtype=torch.float32,
         )
         offs = list(mb[0].action_offsets_mm)
+        targets = [s.offset_target_mm for s in mb]
 
-        out = model.forward_motor(vis_t, instrs, return_hidden=bool(measure_loss_grad_balance and not measured_balance))
+        out = model.forward_motor(
+            vis_t,
+            instrs,
+            history_index=history_index,
+            return_hidden=bool(measure_loss_grad_balance and not measured_balance),
+        )
         losses = compute_b2_decision_losses(
             out.logits,
             out.offset_norm_pred,
@@ -417,11 +442,13 @@ def _step_one_update_plan(
             offset_scale_mm=offset_scale_mm,
             offset_weight=offset_weight,
             smooth_l1_beta=smooth_l1_beta,
+            offset_targets_mm=None if None in targets else targets,
         )
         valid_mask = losses["valid_mask"]
-        ce_sum = losses["loss_action_per_item"][valid_mask].sum()
-        reg_sum = losses["loss_offset_per_item"][valid_mask].sum()
-        tot_sum = losses["loss_total_per_item"][valid_mask].sum()
+        all_valid = mb_valid == len(mb)
+        ce_sum = _sum_valid(losses["loss_action_per_item"], valid_mask, all_valid=all_valid)
+        reg_sum = _sum_valid(losses["loss_offset_per_item"], valid_mask, all_valid=all_valid)
+        tot_sum = _sum_valid(losses["loss_total_per_item"], valid_mask, all_valid=all_valid)
 
         if (measure_visual_rms or measure_loss_grad_balance) and not measured_vrms:
             vstats = model.measure_visual_rms_stats(vis_t)
@@ -453,34 +480,76 @@ def _step_one_update_plan(
         scaled_loss = tot_sum / n_valid_tot
         scaled_loss.backward()
 
-        sum_ce += float(ce_sum.detach().item())
-        sum_reg += float(reg_sum.detach().item())
-        sum_tot += float(tot_sum.detach().item())
-
         with torch.no_grad():
-            pred_idx = out.logits.detach().argmax(dim=-1).cpu().tolist()
-            pred_reg_mm = (out.offset_norm_pred.detach().float().cpu() * float(offset_scale_mm)).tolist()
-            mu_star = losses["mu_star_mm"].detach().cpu().tolist()
-            for s, pi, rmm, mstar in zip(mb, pred_idx, pred_reg_mm, mu_star, strict=True):
-                if s.is_solvable:
-                    if s.action_success[int(pi)]:
-                        n_correct_valid += 1
-                    reg_abs_errs.append(abs(float(rmm) - float(mstar)))
+            stats = torch.cat(
+                [
+                    torch.stack([ce_sum, reg_sum, tot_sum]).float(),
+                    out.logits.argmax(dim=-1).float(),
+                    out.offset_norm_pred.float(),
+                    losses["mu_star_mm"].float(),
+                    losses["loss_action_per_item"].float(),
+                    losses["loss_offset_per_item"].float(),
+                ]
+            )
+        microbatch_stats.append((mb, stats))
 
-    proj_gn = _grad_norm_of_module(model.projector)
-    mtok_gn = _grad_norm_of_module(model.motor_tokens)
-    menc_gn = _grad_norm_of_module(model.motor_encoder)
-    adec_gn = _grad_norm_of_module(model.action_decoder)
-    lora_a_params = [m.lora_A for m in model.motor_lora_modules.values()] if model.has_motor_lora else []
-    lora_b_params = [m.lora_B for m in model.motor_lora_modules.values()] if model.has_motor_lora else []
-    lora_a_gn = _grad_norm_of_params(lora_a_params) if lora_a_params else 0.0
-    lora_b_gn = _grad_norm_of_params(lora_b_params) if lora_b_params else 0.0
-    lora_gn = math.sqrt(lora_a_gn * lora_a_gn + lora_b_gn * lora_b_gn)
-
+    lora_modules = list(model.motor_lora_modules.values())
+    grad_sums_by_group = {
+        "projector": _squared_grad_sums(model.projector.parameters()),
+        "motor_tokens": _squared_grad_sums(model.motor_tokens.parameters()),
+        "motor_encoder": _squared_grad_sums(model.motor_encoder.parameters()),
+        "action_decoder": _squared_grad_sums(model.action_decoder.parameters()),
+        "lora_a": _squared_grad_sums(m.lora_A for m in lora_modules),
+        "lora_b": _squared_grad_sums(m.lora_B for m in lora_modules),
+    }
     all_trainable = [p for g in optimizer.param_groups for p in g["params"]]
-    total_gn = float(torch.nn.utils.clip_grad_norm_(all_trainable, float(grad_clip)).item())
-    if not math.isfinite(total_gn):
-        raise RuntimeError(f"Non-finite gradient norm detected at update {plan.update_idx}: {total_gn}")
+    total_grad_norm = torch.nn.utils.clip_grad_norm_(all_trainable, float(grad_clip))
+
+    # The only GPU -> CPU transfer of a normal update.
+    flat_grad_sums = [s for sums in grad_sums_by_group.values() for s in sums]
+    host = torch.cat([*(s for _, s in microbatch_stats), torch.stack([*flat_grad_sums, total_grad_norm])]).cpu()
+
+    sum_ce = 0.0
+    sum_reg = 0.0
+    sum_tot = 0.0
+    n_correct_valid = 0
+    reg_abs_errs: list[float] = []
+    decisions: list[dict[str, float]] = []
+    cursor = 0
+    for mb, stats in microbatch_stats:
+        values = host[cursor : cursor + stats.numel()]
+        cursor += stats.numel()
+        mb_ce, mb_reg, mb_tot = values[:3].tolist()
+        sum_ce += mb_ce
+        sum_reg += mb_reg
+        sum_tot += mb_tot
+        pred_idx, pred_reg_norm, mu_star, item_ce, item_reg = values[3:].reshape(5, len(mb))
+        pred_reg_mm = pred_reg_norm * float(offset_scale_mm)
+        for s, pi, rmm, mstar in zip(mb, pred_idx.tolist(), pred_reg_mm.tolist(), mu_star.tolist(), strict=True):
+            if s.is_solvable:
+                n_correct_valid += int(s.action_success[int(pi)])
+                reg_abs_errs.append(abs(rmm - mstar))
+        columns = (pred_idx, pred_reg_mm, mu_star, item_ce, item_reg)
+        names = ("chosen_idx", "offset_mm", "target_mm", "loss_action", "loss_offset")
+        decisions += [dict(zip(names, row, strict=True)) for row in zip(*(c.tolist() for c in columns), strict=True)]
+
+    total_gn = float(host[-1])
+    if not torch.isfinite(host).all():
+        raise RuntimeError(
+            f"Non-finite training statistics at update {plan.update_idx}: loss={sum_tot / n_valid_tot}, grad_norm={total_gn}"
+        )
+
+    grad_norms: dict[str, float] = {}
+    for name, sums in grad_sums_by_group.items():
+        grad_norms[name] = math.sqrt(sum(host[cursor : cursor + len(sums)].tolist()))
+        cursor += len(sums)
+    proj_gn = grad_norms["projector"]
+    mtok_gn = grad_norms["motor_tokens"]
+    menc_gn = grad_norms["motor_encoder"]
+    adec_gn = grad_norms["action_decoder"]
+    lora_a_gn = grad_norms["lora_a"]
+    lora_b_gn = grad_norms["lora_b"]
+    lora_gn = math.sqrt(lora_a_gn * lora_a_gn + lora_b_gn * lora_b_gn)
     clip_coeff = min(1.0, float(grad_clip) / total_gn) if total_gn > 0.0 else 1.0
     head_sq_frac = float((menc_gn * menc_gn + adec_gn * adec_gn) / (total_gn * total_gn)) if total_gn > 0.0 else 0.0
 
@@ -519,6 +588,7 @@ def _step_one_update_plan(
         "action_h_goal_l2_diff": action_h_goal_l2_diff,
         "action_h_goal_cos_sim": action_h_goal_cos_sim,
         "relative_param_update_norm": rel_updates,
+        **({"decisions": decisions} if return_decisions else {}),
     }
 
 
@@ -835,6 +905,7 @@ def run_b2_coupling_smoke(
             grad_clip=float(tcfg.get("grad_clip", 1.0)),
             measure_loss_grad_balance=(plan.update_idx in (1, max_updates)),
             measure_relative_updates=is_eval_10,
+            shared_visual_prefix=bool(tcfg.get("shared_visual_prefix", False)),
         )
         final_step_stats = st
         if plan.update_idx == 1:
@@ -1208,6 +1279,8 @@ def train_b2_policy(
     stop_at_update = int(max_updates_override) if max_updates_override is not None else planned_total_updates
     micro_batch = int(tcfg.get("micro_batch", 4))
     grad_accum = int(tcfg.get("grad_accum", 4))
+    # Training only: the official evaluation always gives every decision its own sequence.
+    shared_visual_prefix = bool(tcfg.get("shared_visual_prefix", False))
     primary_bs = int(tcfg.get("primary_eval_batch_size", 4))
     ckpt_every = int(tcfg.get("checkpoint_every_updates", 150))
     eval_updates = {int(u) for u in tcfg.get("eval_updates", [250, 500])}
@@ -1404,7 +1477,9 @@ def train_b2_policy(
     consumed_histories = 0
     skipped_empty_updates = 0
     if resuming_existing:
-        model.load_checkpoint(ckpt_latest_dir)
+        ckpt_audit = model.load_checkpoint(ckpt_latest_dir)
+        if ckpt_audit["frozen_llm_weight_digest"] != baseline_frozen_digest:
+            raise RuntimeError("Resume refused: the frozen LLM weights differ from those used for this checkpoint.")
         tstate = torch.load(ckpt_latest_dir / "trainer_state.pt", map_location="cpu", weights_only=False)
         optimizer.load_state_dict(tstate["optimizer"])
         scheduler.load_state_dict(tstate["scheduler"])
@@ -1440,6 +1515,7 @@ def train_b2_policy(
         "stop_at_update": stop_at_update,
         "warmup_updates": warmup_updates,
         "primary_decoder": primary_decoder,
+        "shared_visual_prefix": shared_visual_prefix,
         "eval_precision_mode": OFFICIAL_EVAL_PRECISION_MODE,
         "llm_attention_implementation": inspect_llm_attention_implementation(model),
         "cuda_state_before_train": capture_cuda_precision_state(),
@@ -1471,8 +1547,16 @@ def train_b2_policy(
     t_train0 = time.perf_counter()
     clipped_count = 0
     step_count_since_log = 0
+    # Wall time per part of the run. One update ends with a GPU read-back, so averages over updates are reliable.
+    stage_seconds = {"updates": 0.0, "checkpoints": 0.0, "collapse_probes": 0.0, "intermediate_evals": 0.0}
+    update_seconds_at_last_log = 0.0
+    updates_at_last_log = 0
+    updates_this_process = 0
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
 
     def _save_latest_checkpoint(upd: int, cons_h: int) -> None:
+        t_ckpt0 = time.perf_counter()
         model.save_checkpoint(
             ckpt_latest_dir,
             extra_meta={
@@ -1498,9 +1582,11 @@ def train_b2_policy(
         )
         if on_checkpoint_saved is not None:
             on_checkpoint_saved(ckpt_latest_dir, upd)
+        stage_seconds["checkpoints"] += time.perf_counter() - t_ckpt0
 
     model.train_mode()
     for plan in plans:
+        t_update0 = time.perf_counter()
         st = _step_one_update_plan(
             model,
             plan,
@@ -1513,7 +1599,10 @@ def train_b2_policy(
             grad_clip=float(tcfg.get("grad_clip", 1.0)),
             measure_loss_grad_balance=(plan.update_idx in grad_balance_steps),
             measure_visual_rms=(plan.update_idx in vrms_diag_steps),
+            shared_visual_prefix=shared_visual_prefix,
         )
+        stage_seconds["updates"] += time.perf_counter() - t_update0
+        updates_this_process += 1
         global_update = plan.update_idx
         consumed_histories = plan.end_consumed_histories
         if st["skipped"]:
@@ -1542,6 +1631,9 @@ def train_b2_policy(
                 "lr_projector": lr_proj,
                 "lr_motor_head": lr_head,
                 "gradient_clip_fraction": clip_frac,
+                "mean_update_seconds": (stage_seconds["updates"] - update_seconds_at_last_log)
+                / (updates_this_process - updates_at_last_log),
+                **read_peak_gpu_memory_gb(),
                 **st,
             }
             with metrics_path.open("a", encoding="utf-8") as mf:
@@ -1560,8 +1652,11 @@ def train_b2_policy(
             )
             clipped_count = 0
             step_count_since_log = 0
+            update_seconds_at_last_log = stage_seconds["updates"]
+            updates_at_last_log = updates_this_process
 
         if global_update in collapse_probe_steps and global_update < stop_at_update:
+            t_probe0 = time.perf_counter()
             cprobe = evaluate_policy_collapse_probe(
                 model,
                 b2_cfg,
@@ -1570,6 +1665,7 @@ def train_b2_policy(
                 primary_bs=primary_bs,
                 recent_head_sq_grad_fracs=recent_head_sq_fracs,
             )
+            stage_seconds["collapse_probes"] += time.perf_counter() - t_probe0
             cprobe["step"] = int(global_update)
             collapse_probes[int(global_update)] = cprobe
             with metrics_path.open("a", encoding="utf-8") as mf:
@@ -1607,6 +1703,7 @@ def train_b2_policy(
                 break
 
         if global_update in eval_updates and global_update < stop_at_update:
+            t_eval0 = time.perf_counter()
             tr_p, _ = predict_b2_decisions(
                 model, b2_cfg, train_sub_labels, train_feats, prompt_mode="train", template_idx=0, batch_size=primary_bs
             )
@@ -1619,6 +1716,7 @@ def train_b2_policy(
             va_m = summarize_b2_predictions(
                 decode_prediction_records(va_p, val_sub_labels, primary_decoder), val_sub_labels
             )
+            stage_seconds["intermediate_evals"] += time.perf_counter() - t_eval0
             ev_rec = {
                 "event": "intermediate_eval",
                 "step": global_update,
@@ -1643,6 +1741,7 @@ def train_b2_policy(
             _save_latest_checkpoint(global_update, consumed_histories)
 
     train_wall_s = time.perf_counter() - t_train0
+    t_final0 = time.perf_counter()
 
     # 4. Primary final evaluation (ONLY when reaching planned_total_updates without early collapse stop)
     final_report: dict[str, Any] | None = None
@@ -1712,6 +1811,11 @@ def train_b2_policy(
         "effective_epochs_completed": round(consumed_histories / n_h, 4),
         "skipped_empty_updates": skipped_empty_updates,
         "train_wall_seconds": round(train_wall_s, 2),
+        "stage_seconds": {
+            **{k: round(v, 2) for k, v in stage_seconds.items()},
+            "final_evaluation_and_checkpoint": round(time.perf_counter() - t_final0, 2),
+        },
+        **read_peak_gpu_memory_gb(),
         "early_stop_policy_collapse": early_stop_policy_collapse,
         "collapse_probes": {str(k): v for k, v in sorted(collapse_probes.items())},
         "train_sub_final_success": None if train_sub_final is None else train_sub_final["overall_success"],

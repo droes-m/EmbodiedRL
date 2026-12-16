@@ -91,6 +91,27 @@ def _compute_llm_frozen_base_digest(llm: Any, *, chunk_bytes: int = 16 * 1024 * 
     return h.hexdigest()
 
 
+def _compute_llm_frozen_base_checksum(llm: Any, *, chunk_values: int = 16 * 1024 * 1024) -> tuple[int, ...]:
+    """Cheap change detector: one integer sum per frozen parameter, computed on the GPU.
+
+    It catches any single changed value, but not changes that cancel out (such as two swapped values). It therefore
+    only replaces a repeated SHA-256 on intermediate checkpoints, never the full hashes that prove the LLM is frozen.
+    Summing in chunks keeps the temporary int64 copy small.
+    """
+    import torch
+
+    int_dtypes = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+    with torch.no_grad():
+        sums = [
+            torch.stack(
+                [c.sum(dtype=torch.int64) for c in p.detach().view(int_dtypes[p.element_size()]).flatten().split(chunk_values)]
+            ).sum()
+            for nm, p in llm.named_parameters()
+            if not nm.endswith((".lora_A", ".lora_B"))
+        ]
+        return tuple(torch.stack(sums).cpu().tolist())
+
+
 def _build_switchable_lora_linear(base_layer: Any, *, r: int, alpha: float, dropout: float = 0.0):
     """Wrap a frozen `nn.Linear` with a switchable, never-merged FP32 LoRA adapter (zero contribution at init)."""
     import torch
@@ -228,6 +249,8 @@ class GateB2QwenPolicy:
         self.motor_lora_modules: dict[str, Any] = dict(motor_lora_modules or {})
         self.motor_lora_config: dict[str, Any] = dict(motor_lora_config or {})
         self.pre_injection_base_digest = pre_injection_base_digest
+        # (checksum, full SHA-256) of the frozen base weights at the last full hash in this process.
+        self._hashed_frozen_base: tuple[tuple[int, ...], str] | None = None
         self.text_embedding_rms: float = float(text_embedding_rms) if text_embedding_rms is not None else 0.0
         self.visual_rms_cap_ratio: float | None = (
             float(visual_rms_cap_ratio) if visual_rms_cap_ratio is not None else None
@@ -288,6 +311,7 @@ class GateB2QwenPolicy:
         llm_override: Any = None,
         tokenizer_override: Any = None,
         init_seed: int | None = None,
+        projector_builder: Any = build_visual_projector,
     ) -> GateB2QwenPolicy:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -369,7 +393,7 @@ class GateB2QwenPolicy:
         offset_scale_mm = float(mcfg.get("offset_scale_mm", 144.0))
 
         def _init_modules():
-            proj = build_visual_projector(
+            proj = projector_builder(
                 d_vis=int(d_vis),
                 hidden_size=hidden_size,
                 mid_dim=int(mcfg.get("projector_mid_dim", 512)),
@@ -480,7 +504,21 @@ class GateB2QwenPolicy:
 
     def compute_frozen_llm_weight_digest(self, *, chunk_bytes: int = 16 * 1024 * 1024) -> str:
         """Full streaming SHA-256 over EVERY frozen base parameter of `self.llm` in native dtype (P0-C)."""
-        return _compute_llm_frozen_base_digest(self.llm, chunk_bytes=chunk_bytes)
+        digest = _compute_llm_frozen_base_digest(self.llm, chunk_bytes=chunk_bytes)
+        self._hashed_frozen_base = (_compute_llm_frozen_base_checksum(self.llm), digest)
+        return digest
+
+    def frozen_llm_weight_digest_for_checkpoint(self) -> tuple[str, str]:
+        """Return `(digest, source)`: the last full SHA-256 if the GPU checksum still matches, or a first full one.
+
+        A different checksum proves that a frozen weight changed, so no checkpoint may be written.
+        """
+        if self._hashed_frozen_base is None:
+            return self.compute_frozen_llm_weight_digest(), "full_sha256"
+        checksum, digest = self._hashed_frozen_base
+        if checksum != _compute_llm_frozen_base_checksum(self.llm):
+            raise RuntimeError("Frozen LLM weights changed since the last full SHA-256. Training must stop.")
+        return digest, "reference_to_last_full_sha256"
 
     def compute_motor_lora_weight_digest(self) -> str | None:
         """Deterministic SHA-256 over all switchable motor-LoRA `(lora_A, lora_B)` parameters (None if disabled)."""
@@ -571,6 +609,12 @@ class GateB2QwenPolicy:
         import torch
 
         return torch.amp.autocast(device_type="cuda", enabled=False) if self.device == "cuda" else nullcontext()
+
+    def _llm_autocast_ctx(self):
+        """Precision of the LLM pass: BF16 on the GPU. A test that needs FP32 on the GPU must replace this method."""
+        import torch
+
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if self.device == "cuda" else nullcontext()
 
     def _apply_visual_rms_cap_fp32(self, x_fp32):
         """One-sided per-token FP32 RMS cap at `text_embedding_rms * visual_rms_cap_ratio` (Astra B2.2 v4)."""
@@ -687,15 +731,65 @@ class GateB2QwenPolicy:
 
         return inputs_embeds, attention_mask, position_ids, query_positions
 
+    def _assemble_shared_prefix_batch(
+        self, vis_emb, prefix_ids: list[int], suffix_ids: list[list[int]], history_index: list[int]
+    ) -> tuple[Any, Any, Any, list[int]]:
+        """Build one row per history: `[PREFIX] [VIDEO] [INSTRUCTION 1] [ACTION_QUERY] [INSTRUCTION 2] [ACTION_QUERY] ...`.
+
+        Every instruction sees the shared prefix and itself, never another instruction, and its positions continue
+        right after the video. So each decision gets the same computation as in its own sequence.
+        Returns `(inputs_embeds, attention_mask, position_ids, query_positions)` with a boolean 4D attention mask.
+        """
+        import torch
+        from torch.nn.utils.rnn import pad_sequence
+
+        emb_layer = self.llm.get_input_embeddings()
+        with self._no_autocast_ctx():
+            query_emb = self.motor_tokens.get_embeddings((PRIMARY_ACTION_QUERY_TOKEN,)).to(dtype=vis_emb.dtype)
+        prefix_emb = emb_layer(torch.tensor(prefix_ids, dtype=torch.long, device=self.device))
+        shared_len = len(prefix_ids) + int(vis_emb.shape[1])
+
+        row_embeds: list[Any] = []
+        row_positions: list[Any] = []
+        row_branches: list[Any] = []  # 0 = shared prefix, 1.. = instruction number, -1 = padding
+        query_positions = [0] * len(history_index)
+        for h in range(int(vis_emb.shape[0])):
+            embeds = [prefix_emb, vis_emb[h]]
+            positions = list(range(shared_len))
+            branches = [0] * shared_len
+            items = [i for i, item_history in enumerate(history_index) if item_history == h]
+            for branch, i in enumerate(items, start=1):
+                embeds += [emb_layer(torch.tensor(suffix_ids[i], dtype=torch.long, device=self.device)), query_emb]
+                branch_len = len(suffix_ids[i]) + 1
+                positions += range(shared_len, shared_len + branch_len)
+                branches += [branch] * branch_len
+                query_positions[i] = len(branches) - 1
+            row_embeds.append(torch.cat(embeds, dim=0))
+            row_positions.append(torch.tensor(positions))
+            row_branches.append(torch.tensor(branches))
+
+        inputs_embeds = pad_sequence(row_embeds, batch_first=True)
+        position_ids = pad_sequence(row_positions, batch_first=True).to(self.device)
+        branch = pad_sequence(row_branches, batch_first=True, padding_value=-1).to(self.device)
+        seq_len = int(branch.shape[1])
+        causal = torch.ones((seq_len, seq_len), dtype=torch.bool, device=self.device).tril()
+        is_shared_or_same_branch = (branch[:, None, :] == 0) | (branch[:, :, None] == branch[:, None, :])
+        return inputs_embeds, (causal & is_shared_or_same_branch)[:, None], position_ids, query_positions
+
     def forward_motor(
         self,
         vis_feats,
         instructions: list[str],
         *,
+        history_index: list[int] | None = None,
         return_hidden: bool = False,
         adapter_enabled: bool = True,
     ) -> MotorOutput:
-        """Single-pass motor forward (`use_cache=False`) over `[VIDEO] [INSTRUCTION] [ACTION_QUERY]`."""
+        """Single-pass motor forward (`use_cache=False`) over `[VIDEO] [INSTRUCTION] [ACTION_QUERY]`.
+
+        Without `history_index`, `vis_feats` holds one video per instruction. With it, `vis_feats` holds every video
+        once and `history_index[i]` is the video of `instructions[i]`, so the LLM processes each video only once.
+        """
         import torch
 
         b_size = len(instructions)
@@ -706,37 +800,45 @@ class GateB2QwenPolicy:
         vis_emb = self._project_visual_features(vis_feats, emb_dtype)  # (B, N_vis, H)
         n_vis = int(vis_emb.shape[1])
 
-        segments_per_item: list[list[SequenceSegment]] = []
-        for instr in instructions:
-            p_ids, s_ids, _tot = split_b2_prompt_around_video_marker(
+        prompt_ids = [
+            split_b2_prompt_around_video_marker(
                 self.tokenizer,
                 instr,
                 n_visual_tokens=n_vis,
                 n_motor_tokens=1,
                 max_seq_len=self.max_seq_len,
-            )
-            segments_per_item.append(
+            )[:2]
+            for instr in instructions
+        ]
+        if history_index is None:
+            segments_per_item: list[list[SequenceSegment]] = [
                 [
                     TextSegment(tuple(p_ids)),
                     VisualSegment(visual_turn_idx=0),
                     TextSegment(tuple(s_ids)),
                     MotorTokenSegment((PRIMARY_ACTION_QUERY_TOKEN,)),
                 ]
+                for p_ids, s_ids in prompt_ids
+            ]
+            inputs_embeds, attention_mask, position_ids, query_positions = self._assemble_segment_batch(
+                segments_per_item,
+                visual_turns=[vis_emb],
+            )
+        else:
+            if len(history_index) != b_size or set(history_index) != set(range(int(vis_emb.shape[0]))):
+                raise ValueError("history_index must give one video per instruction and use every video.")
+            if self.llm.config._attn_implementation != "sdpa":
+                raise ValueError("The shared visual prefix uses a boolean attention mask, which only SDPA reads correctly.")
+            prefix_ids = prompt_ids[0][0]
+            if any(p_ids != prefix_ids for p_ids, _ in prompt_ids):
+                raise ValueError("A shared visual prefix requires the same text before the video in every prompt.")
+            inputs_embeds, attention_mask, position_ids, query_positions = self._assemble_shared_prefix_batch(
+                vis_emb, prefix_ids, [s_ids for _, s_ids in prompt_ids], history_index
             )
 
-        inputs_embeds, attention_mask, position_ids, query_positions = self._assemble_segment_batch(
-            segments_per_item,
-            visual_turns=[vis_emb],
-        )
-
         backbone, _lm_head = self._resolve_backbone_and_lm_head()
-        autocast_ctx = (
-            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-            if self.device == "cuda"
-            else nullcontext()
-        )
         adapter_ctx = self.motor_adapter_enabled() if adapter_enabled else self.motor_adapter_disabled()
-        with adapter_ctx, autocast_ctx:
+        with adapter_ctx, self._llm_autocast_ctx():
             if backbone is not None:
                 out = backbone(
                     inputs_embeds=inputs_embeds,
@@ -757,7 +859,7 @@ class GateB2QwenPolicy:
                 )
                 hidden_all = out.hidden_states[-1]
 
-        row_idx = torch.arange(b_size, device=self.device)
+        row_idx = torch.tensor(history_index if history_index is not None else range(b_size), device=self.device)
         q_pos_t = torch.tensor(query_positions, dtype=torch.long, device=self.device)
         action_h = hidden_all[row_idx, q_pos_t]  # (B, H)
 
@@ -799,12 +901,7 @@ class GateB2QwenPolicy:
             position_ids[i, :L] = torch.arange(L, dtype=torch.long, device=self.device)
             last_pos.append(L - 1)
 
-        autocast_ctx = (
-            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-            if self.device == "cuda"
-            else nullcontext()
-        )
-        with self.motor_adapter_disabled(), torch.inference_mode(), autocast_ctx:
+        with self.motor_adapter_disabled(), torch.inference_mode(), self._llm_autocast_ctx():
             out = self.llm(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -819,6 +916,7 @@ class GateB2QwenPolicy:
 
     def save_checkpoint(self, out_dir: Path | str, *, extra_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """Atomically save modular motor components separately (+ `motor_lora.pt` when B2.2 enabled)."""
+        digest, digest_source = self.frozen_llm_weight_digest_for_checkpoint()
         cdir = Path(out_dir)
         cdir.mkdir(parents=True, exist_ok=True)
         _save_state_atomic(self.projector.state_dict(), cdir / "projector.pt")
@@ -836,7 +934,8 @@ class GateB2QwenPolicy:
             _save_state_atomic(lora_state, cdir / "motor_lora.pt")
 
         audit = self.trainable_parameter_audit()
-        audit["frozen_llm_weight_digest"] = self.compute_frozen_llm_weight_digest()
+        audit["frozen_llm_weight_digest"] = digest
+        audit["frozen_llm_weight_digest_source"] = digest_source
         audit["trainable_weight_digest"] = self.compute_trainable_weight_digest()
         audit["motor_lora_weight_digest"] = self.compute_motor_lora_weight_digest()
         if extra_meta:
