@@ -1,0 +1,102 @@
+# Gate B3 pilot: natural language, one seed. The six later runs change only --language and --seed.
+# Model, losses and learning rates equal configs/gate_b2_2_scale.yaml. New: 180 visual tokens and the Gate B3 questions.
+
+experiment_version: "b3_pilot_v1"
+dataset_config: "configs/gate_b3.yaml"
+
+# The labels come from one machine. Simulating them again elsewhere gives tiny differences, so use these exact files.
+expected_dataset_hash: "d69d94dc2556"
+expected_labels_sha256:
+  train: "0def4fbf8014b349579a2790f3e526f011ab4dc8a9b3e67c9f5152c76daf856e"
+  val: "2c418e08d12f7c40ef7fe698fe98eab7ac5b37140b21e1b6961328fa2b462317"
+expected_manifest_sha256:
+  train: "c56ffe2606fb1e578654469dbf964fe8cef693ac745339ad74bc7dbd5e2f4698"
+  val: "5698d12ca912bb986dce94b1e9cd5628370387583ed3664511503f62ae71a427"
+
+model:
+  variant: "b2.2"                     # The policy class and its motor-LoRA are those of Gate B2.2.
+  llm_id: "Qwen/Qwen3-4B"
+  llm_revision: "1cfa9a7208912126459214e8b04321603b3df60c"
+  tokenizer_revision: "1cfa9a7208912126459214e8b04321603b3df60c"
+  hidden_size: 2560
+  projector_mid_dim: 512
+  motor_latent_dim: 256
+  decoder_type: "intercept_1d"
+  n_actions: 49
+  offset_scale_mm: 144.0
+  max_seq_len: 256                    # Per question: text before the video + 180 visual tokens + question + query.
+  freeze_llm: true
+  visual_rms_cap_ratio: 1.5
+  motor_lora:
+    enabled: true
+    layers: [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    r: 8
+    alpha: 16
+    dropout: 0.0
+    bias: "none"
+
+training:
+  language: "natural"                 # natural | swapped
+  seed: 101
+  total_updates: 1500                 # 24,000 decisions over 3,000 clips
+  # Setting chosen by the L4 benchmark: 8 decisions per microbatch, two questions per video, shared video prefix.
+  micro_batch: 8
+  grad_accum: 2
+  questions_per_clip: 2               # Always two different answers, so the video alone can never be enough.
+  shared_visual_prefix: true
+  # Chance of each kind of question. Scenes without relation questions rescale the other two.
+  question_mix: {color: 0.25, place: 0.15, relation: 0.60}
+  lr_projector: 1.0e-4
+  lr_motor_head: 3.0e-4
+  lr_motor_lora: 5.0e-5
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.05
+  grad_clip: 1.0
+  loss_offset_weight: 0.5
+  smooth_l1_beta: 0.1
+  log_every_updates: 25
+  checkpoint_every_updates: 300
+
+evaluation:
+  # Official numbers: the base sentence, one decision at a time, strict precision, regression output (as in Gate B2).
+  primary_relation_scenes: 200
+  # To go on after the pilot: this much better than a policy that knows everything except the exact places of the zones.
+  min_gain_over_order_only: 0.05
+  # Everything else shares the video between questions and is only used to compare within one run.
+  curve_updates: [150, 300, 600, 900, 1200]     # The last update is always added.
+  curve_change_from: 900
+  curve_val_scenes: 100
+  curve_train_scenes: 50
+  curve_control_scenes: 25
+  diagnostic_relation_scenes: 100
+  diagnostic_distractor_scenes: 100
+  contrast_relation_scenes: 50
+  clips_per_batch: 2
+  n_bootstrap: 10000
+
+# Control 1: can Qwen3-4B learn these 32 questions by heart? The pilot starts only when it can, with fresh weights.
+# The four scenes show black, red, brown and gray once in every place. Every relation in them is a trained one.
+control:
+  scenes: [train_relation_00000, train_relation_00013, train_relation_00094, train_relation_00595]
+  max_updates: 500
+  warmup_updates: 20                  # Constant learning rates afterwards.
+  first_evaluation: 100
+  evaluate_every: 25
+  evaluations_to_pass: 2              # In a row.
+  # These limits hold for the 49 classes, as in Gate B2. The regression output is only reported.
+  min_success: 0.9375                 # 30 of 32 questions
+  min_full_clips: 0.75                # 6 of 8 clips with all four questions right
+  min_loss_without_input: 0.25        # Success lost without the instruction, and with the opposite motion
+
+determinism:
+  updates: 20
+
+# One ceiling for the whole Colab session: install, encoding, Control 1, training, evaluation and copying to Drive.
+budget:
+  required_gpu: "L4"
+  estimated_cu_per_hour: {L4: 2.75}
+  target_cu: 4.0
+  hard_max_cu: 5.5
+  max_runtime_s: 7200
+  shutdown_margin_s: 300

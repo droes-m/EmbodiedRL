@@ -106,6 +106,7 @@ def build_intercept_xml(
     camera_pos: tuple[float, float, float] = (0.03, 0.0, 0.65),
     camera_fovy: float = 46.0,
     offsize: int = 512,
+    pusher_radius_m: float = PUSHER_RADIUS,
 ) -> str:
     """Build deterministic headless MuJoCo MJCF for the Gate B1 intercept-push table."""
     if shape.kind == "box":
@@ -161,7 +162,7 @@ def build_intercept_xml(
     <body name="pusher" pos="0 0 {OBJECT_HALF_H:.5f}">
       <joint name="px" type="slide" axis="1 0 0" damping="0"/>
       <joint name="py" type="slide" axis="0 1 0" damping="0"/>
-      <geom name="pusher_geom" type="cylinder" size="{PUSHER_RADIUS:.5f} {OBJECT_HALF_H:.5f}"
+      <geom name="pusher_geom" type="cylinder" size="{pusher_radius_m:.5f} {OBJECT_HALF_H:.5f}"
             mass="{PUSHER_MASS:.5f}" rgba="0.12 0.42 0.92 1"
             friction="{CONTACT_FRICTION:.4f} 0.005 0.0001" solref="{SOLREF[0]:.4f} {SOLREF[1]:.2f}"
             contype="1" conaffinity="1"/>
@@ -209,6 +210,7 @@ class InterceptSim:
         camera_pos: tuple[float, float, float] = (0.03, 0.0, 0.65),
         camera_fovy: float = 46.0,
         enable_renderer: bool = True,
+        pusher_radius_m: float = PUSHER_RADIUS,
     ) -> None:
         self.shape = shape
         self.goals = goals
@@ -220,6 +222,7 @@ class InterceptSim:
             camera_pos=camera_pos,
             camera_fovy=camera_fovy,
             offsize=offsize,
+            pusher_radius_m=pusher_radius_m,
         )
         self.model = mujoco.MjModel.from_xml_string(self.xml)
         self.data = mujoco.MjData(self.model)

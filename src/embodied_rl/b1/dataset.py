@@ -41,7 +41,12 @@ def load_b1_config(config_path: Path | str) -> dict[str, Any]:
 
 
 def compute_dataset_hash(cfg: dict[str, Any]) -> str:
-    """Deterministic short hash covering physics, shapes, goals, actions, video, and sampling specs."""
+    """Deterministic short hash covering physics, shapes, goals, actions, video, and sampling specs.
+
+    A dataset with other sections (Gate B3) computes its own hash and passes it as `dataset_hash`.
+    """
+    if "dataset_hash" in cfg:
+        return cfg["dataset_hash"]
     key_obj = {
         "version": cfg.get("version", "b1_v0.1"),
         "renderer_version": RENDERER_VERSION,

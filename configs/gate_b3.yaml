@@ -1,0 +1,138 @@
+# Gate B3: variable goal zones and composed instructions. Design and reasons: docs/GATE_B3_ONTWERP.md
+# Physics that is not listed here comes from src/embodied_rl/sim/intercept.py.
+
+version: "b3_v1"
+data_root: "data/b3"
+
+pusher_radius_m: 0.045
+block:
+  length_m: 0.095
+  width_m: 0.060
+
+sampling:
+  y_range_m: [-0.035, 0.035]
+  theta_range_rad: [-1.45, 1.45]
+  vy_abs_range_mps: [0.10, 0.24]
+  damp_rate_range_s: [0.34, 1.30]
+  omega_abs_range_rps: [0.5, 2.0]
+  omega_signs_cycle: [-1, 1, 0, 0]  # Scene index modulo 4.
+
+zones:
+  half_width_mm: 20.0
+  min_gap_mm: 8.0
+  center_range_mm: 130.0
+  depth_mm: 40.0                    # Visual only: the front edge stays on the crossing line.
+
+# The single colour table for labels and images. Three of these six are visible per scene.
+colors:
+  green: [0.08, 0.50, 0.18]
+  purple: [0.36, 0.10, 0.56]
+  black: [0.08, 0.08, 0.08]
+  red: [0.75, 0.05, 0.05]
+  brown: [0.35, 0.18, 0.06]
+  gray: [0.38, 0.38, 0.38]
+
+# Never asked in the train split. Both belong to the primary metric.
+held_out_relations:
+  - {direction: "above", color: "purple"}
+  - {direction: "below", color: "green"}
+
+actions:
+  min_offset_mm: -144
+  max_offset_mm: 144
+  step_mm: 6
+
+video:
+  camera_pos: [0.03, 0.0, 0.65]
+  camera_fovy: 46.0
+  img_size: 384
+  history_frames: 8
+  history_times_ms: [-70, -60, -50, -40, -30, -20, -10, 0]
+
+# A scene depends only on its split seed, kind and index. A larger dataset therefore starts with the same scenes.
+# `full_quartets`: show both held-out colours plus one other, in three arrangements, so every colour visits every place.
+splits:
+  train:
+    seed: 110001
+    relation_scenes: 1000
+    distractor_scenes: 500
+    full_quartets: false
+  val:
+    seed: 120001
+    relation_scenes: 400
+    distractor_scenes: 200
+    full_quartets: true
+  test:
+    seed: 130001
+    relation_scenes: 1000
+    distractor_scenes: 500
+    full_quartets: true
+    blind: true                     # Generate only for the final evaluation.
+
+vision:                             # Same frozen encoder as configs/gate_b1.yaml.
+  backbone: "vjepa2_1_vit_large_384"
+  hub_repo: "facebookresearch/vjepa2"
+  hub_revision: "204698b45b3712590f06245fbfba32d3be539812"
+  checkpoint_url: "https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitl_dist_vitG_384.pt"
+  checkpoint_sha256: "7ea9b7cb4a75d10644a8a8d42cff9e177b10dca8f02173f0eaf2b0bed82838c6"
+  spatial_pool_grid: 6
+  dtype: "float16"
+
+# The dataset stores what a question means. The text is made later, so both languages share the same clips.
+prompts:
+  # Language B: every key word is replaced by another one with the same token count. Swapping green with purple and
+  # above with below keeps the two unseen phrases ("above the purple", "below the green") the same in both languages.
+  swapped_words:
+    color: {green: "purple", purple: "green", black: "brown", brown: "black", red: "gray", gray: "red"}
+    place: {bottom: "middle", middle: "top", top: "bottom"}
+    direction: {above: "below", below: "above"}
+  synonyms:
+    place: {bottom: "lowest", middle: "central", top: "highest"}
+    direction: {above: "over", below: "under"}
+  # The first sentence of each kind is the base sentence: every contrast below changes exactly one thing in it.
+  train:
+    color:
+      - "Push the orange block into the {color} zone."
+      - "Push the moving block so it crosses the {color} zone."
+      - "Intercept the block and send it through the {color} zone."
+      - "Make the orange block end up in the {color} zone."
+      - "The {color} zone is the target for the block."
+      - "Guide the block to the {color} zone."
+    place:
+      - "Push the orange block into the {place} zone."
+      - "Push the moving block so it crosses the {place} zone."
+      - "Intercept the block and send it through the {place} zone."
+      - "Make the orange block end up in the {place} zone."
+      - "The {place} zone is the target for the block."
+      - "Guide the block to the {place} zone."
+    relation:
+      - "Push the orange block into the zone directly {direction} the {color} one."
+      - "Push the moving block so it crosses the zone just {direction} the {color} one."
+      - "Intercept the block and send it through the zone directly {direction} the {color} one."
+      - "Make the orange block end up in the zone immediately {direction} the {color} one."
+      - "The zone directly {direction} the {color} one is the target for the block."
+      - "Guide the block to the zone that is just {direction} the {color} one."
+      - "Find the {color} zone and push the block into the zone directly {direction} it."
+      - "Look for the zone immediately {direction} the {color} one and send the block there."
+  contrasts:
+    synonym:
+      use_synonyms: true
+      place: "Push the orange block into the {place} zone."
+      relation: "Push the orange block into the zone directly {direction} the {color} one."
+    verb:
+      color: "Slide the orange block into the {color} zone."
+      place: "Slide the orange block into the {place} zone."
+      relation: "Slide the orange block into the zone directly {direction} the {color} one."
+    object_name:
+      color: "Push the orange box into the {color} zone."
+      place: "Push the orange box into the {place} zone."
+      relation: "Push the orange box into the zone directly {direction} the {color} one."
+    word_order:
+      color: "Into the {color} zone, push the orange block."
+      place: "Into the {place} zone, push the orange block."
+      relation: "Into the zone directly {direction} the {color} one, push the orange block."
+    all_changes:
+      use_synonyms: true
+      color: "Into the {color} zone, slide the orange box."
+      place: "Into the {place} zone, slide the orange box."
+      relation: "Into the zone directly {direction} the {color} one, slide the orange box."
