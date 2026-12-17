@@ -16,6 +16,7 @@ from embodied_rl.b3.scenes import load_b3_config, zone_pixel
 from embodied_rl.b3.visual_gate import (
     LIMITS,
     PIXEL_CHECK,
+    SAMPLE,
     TOKEN_SETS,
     failed_limits,
     patch_colors,
@@ -26,7 +27,6 @@ from embodied_rl.b3.visual_gate import (
     train_probe,
 )
 
-SAMPLE = {"train": {"relation": 700, "distractor": 300}, "val": {"relation": 400, "distractor": 200}}
 SAVED_PARTS = ("pooled", "last_12", "strip_24")
 
 

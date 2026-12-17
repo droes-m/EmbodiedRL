@@ -2,7 +2,7 @@
 
 **Status:** vijfde versie, 16 december 2026. Astra beoordeelde de trainer en de evaluatie (CONDITIONAL GO) en het bouwen van de Colab-job (GO). De vier
 P0-punten zijn verwerkt en de Colab-job is gebouwd (sectie 13). De eerste poging op de L4 stopte bij Controle 1 door een fout in de controle zelf
-(sectie 13.5). Die is verbeterd. De pilot is nog niet gestart.
+(sectie 13.5). De tweede poging liep volledig: geldig, maar niet geslaagd. Zie `GATE_B3_PILOT_RESULTATEN.md`.
 
 ## 1. Vraag
 

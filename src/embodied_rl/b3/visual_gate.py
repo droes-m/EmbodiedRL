@@ -29,6 +29,9 @@ TOKEN_SETS = {
 }
 PIXEL_CHECK = "pixels_24x3"  # Mean RGB per patch. It shows whether the probe itself can learn the task.
 
+# How many scenes of each kind the gate uses, with one colour arrangement and both motions.
+SAMPLE = {"train": {"relation": 700, "distractor": 300}, "val": {"relation": 400, "distractor": 200}}
+
 LIMITS = {
     "color_order": 0.95,
     "color_order_shared_cell": 0.90,
@@ -161,12 +164,13 @@ def train_probe(
     batch_size, peak_lr = 64, 1e-3
     optimizer = torch.optim.AdamW(probe.parameters(), lr=peak_lr, weight_decay=0.05)
     steps = epochs * (len(tokens) // batch_size)
+    tokens_on_device = torch.from_numpy(tokens).to(device)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, peak_lr, total_steps=steps, pct_start=0.1)
     for _ in range(epochs):
         order = rng.permutation(len(tokens))
         for start in range(0, len(tokens) - batch_size + 1, batch_size):
-            rows = np.sort(order[start : start + batch_size])
-            color_logits, center_pred, motion_logits = probe(torch.from_numpy(tokens[rows]).to(device).float())
+            rows = torch.from_numpy(np.sort(order[start : start + batch_size])).to(device)
+            color_logits, center_pred, motion_logits = probe(tokens_on_device[rows].float())
             loss = (
                 F.cross_entropy(color_logits.flatten(0, 1), color[rows].flatten())
                 + 10.0 * F.mse_loss(center_pred, center[rows])
