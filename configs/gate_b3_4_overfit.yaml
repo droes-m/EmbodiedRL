@@ -1,0 +1,130 @@
+# B3.4-1 as an exploratory overfit, without a new kernel check (docs/GATE_B3_4_ONTWERP.md, section 9).
+# B3.4-0 and its diagnosis stay registered as BLOCKED: one question's gradient of the motor token differs between
+# flash-linear-attention and the PyTorch reference beyond the bounds, also without padding. Astra's review of
+# 17 December 2026 judged that numerical sensitivity of the motor token rather than a shown fault of fla: replayed
+# through the saved AdamW state, the steps of the most deviating questions agree (cosine >= 0.996).
+# Changes against gate_b3_4_start.yaml: one question per microbatch (no padding between questions) and per evaluation,
+# still 16 per update; the microbatch of an old kernel report is never used; more time for the evaluations one by one.
+# Everything else stays: P0, mu = 0.2, learning rates, global clipping 1.0, seed 101, 300 updates, all limits.
+
+job_commands: [b3_4_overfit]
+stage_max_seconds: {b3_4_overfit: 5400}
+test_files: [tests/test_b3_qwen35.py, tests/test_b3_4.py]
+# No `kernels` package: with it, transformers 5.27 would use kernels of the Hub. Without extras these leave torch alone.
+extra_packages: ["flash-linear-attention==0.6.1", "fla-core==0.6.1"]
+review_decision: "Astra 2026-12-17: GO for B3.4-1 as an exploratory overfit with fla, micro_batch 1, eval_batch_size 1; B3.4-0 and its diagnosis stay BLOCKED; no third kernel run."
+
+experiment_version: "b3_4_overfit_v1"
+dataset_config: "configs/gate_b3.yaml"
+expected_dataset_hash: "d69d94dc2556"
+expected_labels_sha256:
+  train: "0def4fbf8014b349579a2790f3e526f011ab4dc8a9b3e67c9f5152c76daf856e"
+  val: "2c418e08d12f7c40ef7fe698fe98eab7ac5b37140b21e1b6961328fa2b462317"
+
+model:
+  llm_id: "Qwen/Qwen3.5-4B"
+  revision: "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+  transformers_version: "5.27.0"
+
+policy:
+  # The robot question of B3.3 (`instruction`): the language head at its end names the zone, as measured there.
+  prompt: "{instruction} Which zone is the target: bottom, middle or top? Answer with one word."
+  shown_fps: 2.0
+  frames: 8
+  frame_size: 384
+  # The motor heads of the pilot (configs/gate_b3_pilot.yaml).
+  motor_latent_dim: 256
+  n_actions: 49
+  offset_scale_mm: 144.0
+  # The last 16 of 32 layers, as the pilot took the last 16 of 36. Every projection of the attention gets a LoRA:
+  # q, k, v, o in the 8 full attention layers, qkv, z and out in the 24 linear ones.
+  lora:
+    layers: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+    r: 8
+    alpha: 16
+
+training:
+  seed: 101
+  micro_batch: 1
+  gradient_checkpointing: true
+  # The learning rates, loss and clipping of the pilot. Constant after the warmup, as in Control 1.
+  lr_motor_head: 3.0e-4
+  lr_motor_lora: 5.0e-5
+  weight_decay: 1.0e-2
+  warmup_updates: 20
+  grad_clip: 1.0
+  loss_offset_weight: 0.5
+  smooth_l1_beta: 0.1
+  # B3.4 variant B: the language head names the right zone of colour and relation questions. 0.2 is Astra's start value.
+  naming_weight: 0.2
+  naming_words: correct              # correct | swapped (the semantic control, variant C)
+
+overfit:
+  # Chosen by Astra: every colour four times, and in each of the three places. Both motions: 16 clips, 152 questions
+  # (two scenes lack the held-out relations), only trained relations.
+  scenes: [train_relation_00000, train_relation_00013, train_relation_00094, train_relation_00595,
+           train_relation_00064, train_relation_00007, train_relation_00262, train_relation_00302]
+  decisions_per_update: 16           # 9.5 updates use every question once.
+  max_updates: 300
+  evaluate_from: 100
+  evaluate_every: 50
+  eval_batch_size: 1
+  log_every: 10
+  # If microbatch 4 did not fit in memory in B3.4-0: the largest of these that did. The loss stays the same.
+  fallback_micro_batches: [4, 2, 1]
+  micro_batch_from_kernel_check: false
+  # Training stops this long before the stage limit: last evaluation, controls, confirmation, phrasings and copies.
+  reserve_seconds: 900
+  # Astra, 17 December 2026 (docs/GATE_B3_3B_RESULTATEN.md): at update 0 and at the end, the same policy is also asked
+  # the 104 colour and relation questions in the two phrasings of B3.3b that the original model answers well, with and
+  # without the LoRA. Never trained; the decision stays on the trained question. The texts are those of B3.3b.
+  diagnostic_phrasings:
+    suffix: "bottom, middle or top? Answer with one word."
+    direct:                          # P1
+      color: "Three coloured zones lie above each other. Which zone is {color}: "
+      relation: "Three coloured zones lie above each other. Which zone is directly {direction} the {color} one: "
+    target:                          # P3
+      color: "The target is the {color} zone. Which zone is the target: "
+      relation: "The target is the zone directly {direction} the {color} one. Which zone is the target: "
+  # Astra's limits, fixed before the first run. All use the regression output (the official push).
+  limits:
+    naming: 0.95                     # Colour and relation questions: the most likely of the three names is right.
+    success: 0.90
+    success_per_zone: 0.80           # For each answer zone apart: this is where the pilot failed.
+    full_clips: 0.75                 # All 10 questions about a clip right.
+    loss_without_instruction: 0.25   # Success lost with "Push the orange block." only.
+    loss_with_other_motion: 0.25     # Success lost with the clip of the opposite motion.
+
+kernel_check:
+  variants: [torch, fla]
+  speed_micro_batches: [1, 2, 4]
+  updates: 20                        # Real AdamW updates of 16 decisions with flash-linear-attention.
+  balance_updates: [1, 2, 3]         # The loss balance on the batches of these overfit updates (eight clips each).
+  # Astra, 17 December 2026, after the first B3.4-0 on the L4: the first bounds lay below the bf16 noise of the PyTorch
+  # reference itself (1.28 mm, 0.108 for a batch against one by one). Fixed in advance, not relative to measured noise.
+  # 3 mm is half a step of the action grid. They hold for fla against torch and for a batch against one by one.
+  tolerances:
+    max_offset_change_mm: 3.0
+    max_name_log_prob_change: 0.25
+    min_logit_cosine: 0.99           # Of the 49 class logits, centred: catches reversed logits.
+    max_total_loss_relative_change: 0.01
+    loss_part_absolute: 0.03         # Every loss part: at most max(0.03, 1% of the reference).
+    loss_part_relative: 0.01
+    min_group_gradient_cosine: 0.995 # Per group: motor token, rest of the motor head, LoRA.
+    gradient_norm_ratio: [0.9, 1.1]
+    warn_tensor_gradient_cosine: 0.98  # Per tensor of at least 0.001 of the largest gradient norm: only a warning.
+    meaningful_gradient_fraction: 0.001
+    # A batch against the sum of its decisions one by one: when these cancel (R < 0.2), the norm ratio may drift as
+    # long as the error stays small relative to their total size (E <= 0.10).
+    min_cancellation_ratio: 0.2
+    max_cancelled_error: 0.10
+
+# Estimate: 5 min to install and test, 4 min to load, 46 min for 300 updates (16 x 0.57 s), 12 min for the evaluations,
+# phrasings, controls and confirmation one question at a time. The training stops 15 min before the stage limit.
+budget:
+  required_gpu: "L4"
+  estimated_cu_per_hour: {L4: 2.75}
+  target_cu: 3.0
+  hard_max_cu: 4.7
+  max_runtime_s: 6000
+  shutdown_margin_s: 240
