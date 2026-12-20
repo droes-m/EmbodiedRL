@@ -1,0 +1,198 @@
+# Gate B2.2-Scale — B2.2 v4 architecture on ALL 1000 train pairs for 1500 updates (Astra + Claude, 2026-12-16).
+# Changes vs v4: n_pairs 250 -> 1000, total_updates 750 -> 1500, and the pre-registered official decoder is now the
+# continuous regression output (`evaluation.primary_decoder`). Losses, RMS cap, learning rates, prompts and
+# GO thresholds are identical to v4. Data size and update count change together, so this run measures performance,
+# not which of the two caused a gain.
+experiment_version: "b2.2_scale_v0.1"
+dataset_config: "configs/gate_b1.yaml"
+expected_dataset_hash: "932a8ea02942"
+canonical_reference_path: "configs/gate_b1_canonical_splits.json"
+
+# Pinned authoritative references. 1000 pairs = the full train split, so the root-id and action-matrix hashes equal
+# `splits.train.root_id_set_sha256` / `action_success_matrix_sha256` in configs/gate_b1_canonical_splits.json.
+# Do NOT recompute the action hash from local macOS labels: those differ from Colab x86_64 by tiny FMA effects.
+pinned_references:
+  require_pinned_references: true
+  train_selected_root_ids_sha256: "095136a4ae7b53b11017a97982578869ec3b44cc965deb8b8b7178f49e1ccf39"
+  train_selected_history_ids_sha256: "d4633d4cea8b4f7c89c26102ec1a3c58a78186d4616d424609bffd33793d81ee"
+  train_selected_action_success_matrix_sha256: "4a59d845089dc5c127765f52166843ce5ea4b6c12a089df95a36c427af85e20e"
+  val_action_success_matrix_sha256: "f374f670ce4e8a964dd76367ad9ca20ae8e7c18c50567f50818517e0a640183c"
+  train_full_manifest_fingerprint: "19064cfe47a1eb2e"
+  train_full_shards_sha256: "98f7988fdcc3253819c4bb262218b26ceebf91c825cfe850ebe95b29356000f0"
+  val_full_manifest_fingerprint: "6b63058cee5b8c57"
+  val_full_shards_sha256: "a2a7a0e897fb6cfae990a7c9208415f50b5e16e4189919a91f604b6df948b192"
+
+model:
+  variant: "b2.2"
+  llm_id: "Qwen/Qwen3-4B"
+  # Qwen/Qwen3-4B main since 2025-07-26, so this is also what v4 used (v4 only logged the weight digest dbfcecbc...).
+  llm_revision: "1cfa9a7208912126459214e8b04321603b3df60c"
+  tokenizer_revision: "1cfa9a7208912126459214e8b04321603b3df60c"
+  hidden_size: 2560
+  projector_mid_dim: 512
+  motor_latent_dim: 256
+  decoder_type: "intercept_1d"
+  n_actions: 49
+  offset_scale_mm: 144.0
+  max_seq_len: 256
+  freeze_llm: true
+  use_cache: false
+  visual_rms_cap_ratio: 1.5  # Astra B2.2 v4: one-sided per-token FP32 RMS cap at 1.5x text_emb_rms (only experimental change)
+
+  # Astra-approved switchable motor-LoRA: enabled in forward_motor, disabled in forward_text_logits.
+  # Never merged into base weights; frozen base weights remain 100% bit-identical.
+  motor_lora:
+    enabled: true
+    layers: [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    r: 8
+    alpha: 16
+    dropout: 0.0
+    bias: "none"
+
+prompts:
+  # Primary A0 training & evaluation templates (identical to B2.1 for controlled comparison)
+  goal_train:
+    - "Push the moving block so it crosses the {zone_phrase}."
+    - "Intercept the block and send it through the {zone_phrase}."
+  zone_phrases_train:
+    upper: "upper green zone"
+    lower: "lower green zone"
+
+  # Symmetric A1 unseen natural-language conditions (zero-shot eval only, NEVER seen during training)
+  paraphrase_conditions:
+    A1a_synonyms:
+      template: "Deflect the orange object into the {zone_phrase}."
+      zones:
+        upper: "top green target"
+        lower: "bottom green target"
+    A1b_spatial_relation:
+      template: "Deflect the orange object into {zone_phrase}."
+      zones:
+        upper: "the target above the other one"
+        lower: "the target below the other one"
+    A1c_image_reference:
+      template: "Deflect the orange object into {zone_phrase}."
+      zones:
+        upper: "the target nearest the top edge"
+        lower: "the target nearest the bottom edge"
+
+  # Eval-only compositional conditions (Astra B2.2 v5): the goal depends on BOTH the listed zone order and the
+  # ordinal word, so one spatial keyword is not enough. Fully balanced over order x ordinal x goal.
+  compositional_conditions:
+    C1_order_upper_lower:
+      template: "The two green zones are the {zone_a} and {zone_b} ones. Aim for the {ordinal} one."
+      order: ["upper", "lower"]
+      zone_words:
+        upper: "upper"
+        lower: "lower"
+      ordinals:
+        first: "first"
+        second: "second"
+    C1_order_lower_upper:
+      template: "The two green zones are the {zone_a} and {zone_b} ones. Aim for the {ordinal} one."
+      order: ["lower", "upper"]
+      zone_words:
+        upper: "upper"
+        lower: "lower"
+      ordinals:
+        first: "first"
+        second: "second"
+
+  goal_code:
+    template: "Execute the push for {zone_phrase}."
+    zones:
+      upper: "target Z1"
+      lower: "target Z2"
+
+  # Text-only regression questions to verify 100% untouched pretrained Qwen lm_head (adapter disabled)
+  language_regression_questions:
+    - "Is 4.8 centimetres equal to 48 millimetres?"
+    - "Is Paris the capital of France?"
+    - "Is water heavier than air at room temperature?"
+    - "Is 15 greater than 42?"
+    - "Does a cube have five faces?"
+    - "Is 100 millimetres shorter than 5 centimetres?"
+
+# Official decoder for every gate metric: argmax | softmax_expectation | regression (registered before the run).
+# The other decoders are still reported under `decoder_variants`.
+evaluation:
+  primary_decoder: "regression"
+
+training:
+  clip_mode: "full"
+  n_pairs: 1000
+  seed: 101
+  total_updates: 1500                  # 24,000 decisions = 6 epochs over 2000 histories x 2 goals
+  micro_batch: 4
+  grad_accum: 4
+  lr_projector: 1.0e-4
+  lr_motor_head: 3.0e-4
+  lr_motor_lora: 5.0e-5
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.05
+  min_warmup_updates: 20
+  grad_clip: 1.0
+  loss_offset_weight: 0.5
+  smooth_l1_beta: 0.1
+  loss_obs_weight: 0.0
+  eval_updates: [500, 1000]
+  checkpoint_every_updates: 300
+  intermediate_val_pairs: 32
+  train_eval_pairs: 32
+  primary_eval_batch_size: 1         # Official Option B single-decision protocol (strict math SDPA)
+  diagnostic_cross_batch_size: 4     # Full-800 cross-batch (bs=4 vs bs=1) diagnostic
+
+controls:
+  # Control 1: mandatory technical coupling & motor-LoRA gate before real training (reset afterward)
+  smoke_n_solvable_decisions: 32
+  smoke_max_updates: 240                # Astra v3: extended from 120 -> 240 (only experimental change)
+  smoke_min_overfit_success: 0.90625    # >= 29 / 32
+  smoke_batch_parity_pairs: 16          # 64 decisions
+  smoke_batch_parity_min_match: 1.0     # Exact 64/64 bs=1 repeatability
+  smoke_reload_max_logit_diff: 1.0e-5
+  smoke_text_drift_max_diff: 0.0
+
+  # Control 2 & 3: final numerical repeatability (800/800, <= 1e-5) & counterfactuals after the last update
+  final_batch_parity_min_match: 1.0     # Exact 800/800 on Option B bs=1 forward vs reversed
+  final_batch_parity_max_success_diff_pp: 0.0
+  final_repeatability_max_logit_diff: 1.0e-5
+  n_bootstrap_resamples: 10000
+  n_permutations: 10000
+  stats_seed: 42
+
+go_criteria:
+  required_complete_roots: 200
+  required_decisions: 800
+  min_batch_invariance_argmax_match: 1.0
+  max_batch_invariance_success_diff_pp: 0.0
+  max_repeatability_logit_diff: 1.0e-5
+  min_task_success: 0.60
+  min_both_goals_disjoint_success: 0.35
+  min_adjacent_action_pair_acc: 0.65
+  min_goal_swap_advantage_pp: 20.0
+  min_video_specificity_advantage_pp: 15.0
+  overfit_min_train_success: 0.85
+  overfit_max_val_success: 0.45
+  kill_max_val_success: 0.30
+  kill_max_train_success: 0.40
+  conditional_b22_min_val_success: 0.50
+  conditional_b22_min_both_goals_disjoint: 0.25
+  conditional_b22_min_adjacent_pair_acc: 0.55
+
+# Secondary pre-registered semantic transfer criteria (evaluated across A1a, A1b, A1c vs A0_t0)
+semantic_transfer_criteria:
+  min_mean_a1_ratio_of_a0: 0.90
+  min_a1_conditions_goal_swap_ge_15pp: 2
+  a1_goal_swap_threshold_pp: 15.0
+  max_single_a1_drop_vs_a0_pp: 15.0
+
+budget:
+  required_gpu: "L4"
+  target_cu: 3.0
+  hard_max_cu: 5.0
+  max_runtime_s: 5700                   # Expected ~4300 s (~3.3 CU); worst case 4.35 CU, below hard_max_cu
+  shutdown_margin_s: 300
+  estimated_cu_per_hour:
+    L4: 2.75
+    A100: 6.00

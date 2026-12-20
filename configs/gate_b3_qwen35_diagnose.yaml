@@ -1,0 +1,61 @@
+# Gate B3.3 diagnosis: why does Qwen3.5-4B answer otherwise on the Colab L4 than on a Mac or a CPU?
+# Only `diagnose` runs (scripts/diagnose_b3_qwen35.py); the rest equals configs/gate_b3_qwen35.yaml.
+
+job_commands: [diagnose]
+
+experiment_version: "b3_qwen35_diagnose_v1"
+dataset_config: "configs/gate_b3.yaml"
+expected_dataset_hash: "d69d94dc2556"
+expected_labels_sha256:
+  train: "0def4fbf8014b349579a2790f3e526f011ab4dc8a9b3e67c9f5152c76daf856e"
+  val: "2c418e08d12f7c40ef7fe698fe98eab7ac5b37140b21e1b6961328fa2b462317"
+
+model:
+  llm_id: "Qwen/Qwen3.5-4B"
+  revision: "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+  # The clip lasts 70 ms, far shorter than any video the model knows. It is shown as if it has 2 frames per second, the
+  # default of its processor. The order of the frames stays the same.
+  shown_fps: 2.0
+  # The real speed: 8 frames in 70 ms. Only for a second run of the motion question.
+  real_fps: 100.0
+
+questions:
+  # The first scenes of val: the same ones as in the learning curve of the pilot, so `right_zone` can be compared.
+  relation_scenes: 100
+  batch_size: 8
+  # Every sentence ends with the same request for one word. "instruction" is the sentence that the policy hears.
+  suffix: "bottom, middle or top? Answer with one word."
+  direct:
+    color: "Three coloured zones lie above each other. Which zone is {color}: "
+    relation: "Three coloured zones lie above each other. Which zone is directly {direction} the {color} one: "
+  instruction:
+    color: "{instruction} Which zone is the target: "
+    relation: "{instruction} Which zone is the target: "
+  motion: "Is the block moving up or down in this video? Answer with one word."
+  # The decision uses `instruction`, the sentence that the policy hears. `direct` only helps to explain the result.
+  primary_phrasing: instruction
+  # A pair is two questions about one clip that differ in one word: the colour (colour questions, known and new
+  # relations) or "above" against "below" around the middle colour. Every kind of pair must be right in at least half of
+  # the cases. The colour pairs must also be right more often than without the video (95% interval above zero). The
+  # direction pairs cannot: their answers are always "top" and "bottom", which the text alone tells. They exclude
+  # another shortcut. Independent guessing gives one in nine, but half understanding gives much more: finding the colour
+  # and ignoring the direction word gets half of the colour pairs of relations, and none of the direction pairs.
+  min_pairs_right: 0.5
+  # All four relation questions about one clip right. 0.25 is what two independent relation pairs at the limit of 0.5
+  # give. Also here the 95% interval of the gain over no video must lie above zero.
+  min_same_clip_right: 0.25
+  n_bootstrap: 10000
+
+vision:
+  # The same scenes, probe, seeds and limits as the visual gate of V-JEPA (docs/GATE_B3_ONTWERP.md, section 11).
+  batch_size: 8
+  seeds: 3
+  epochs: 40
+
+budget:
+  required_gpu: "L4"
+  estimated_cu_per_hour: {L4: 2.75}
+  target_cu: 0.6
+  hard_max_cu: 1.0
+  max_runtime_s: 1300
+  shutdown_margin_s: 180

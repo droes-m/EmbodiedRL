@@ -1,0 +1,57 @@
+{
+  "dataset_hash": "932a8ea02942",
+  "authoritative_platform": "colab_linux_x86_64_egl_mujoco_4.1.0",
+  "cross_arch_verification_note": "Verified against local macOS ARM64 audit: ids_sha256 100% identical, obs_labels 400/400 identical, hidden_state differs by <=1 ULP (4e-17 rad on theta due to ARM64 vs x86_64 FMA), action_success 396/400 histories (~99.99% trajectories) identical. All 8 Drive V-JEPA caches and remote baselines use these exact authoritative Colab x86_64 splits.",
+  "splits": {
+    "dev": {
+      "split": "dev",
+      "n_histories": 160,
+      "n_manifest_rows": 160,
+      "manifest_label_id_mismatch_count": 0,
+      "n_roots": 80,
+      "incomplete_roots_count": 0,
+      "bad_lateral_pairs_count": 0,
+      "ids_sha256": "7c5b51dec1555a096611400e50f88fd6afee537f93e277e493f87e388e7338f9",
+      "physics_sha256": "2e576b888e46bf828bf4b8068404db182a54869db8977fc8f3f2d95fc8c68a1f",
+      "labels_sha256": "67b34626fd2466aba012ec90de1a2c158fab4ca2345e12877b5ccaa46125a7d7",
+      "decoded_rgb_sha256": "cbb19928e95c3c8c3426cca75dfb76dd3feeea581abbbf3148e0b3ff547221a2",
+      "rgb_clips_hashed": 160,
+      "rgb_t0_mismatches": 0,
+      "root_id_set_sha256": "00a3ff15427a2f6c1f49525d02c197c98f50e129d0119bac594ff6f56a9bb6e0"
+    },
+    "train": {
+      "split": "train",
+      "n_histories": 2000,
+      "n_manifest_rows": 2000,
+      "manifest_label_id_mismatch_count": 0,
+      "n_roots": 1000,
+      "incomplete_roots_count": 0,
+      "bad_lateral_pairs_count": 0,
+      "ids_sha256": "7f8a2d8932a43e1b4d527b539d96da67ec26ba0e0324b539169f450b4fef65f8",
+      "physics_sha256": "8d3f935b2930577e918851d22237cea07aa33d154ee44720a4bcc9dcee7ead85",
+      "labels_sha256": "4149b376cd05d41b9c3ba87066dc5b974c9e25a8a2dd62368fbb29c20ed76c65",
+      "action_success_matrix_sha256": "4a59d845089dc5c127765f52166843ce5ea4b6c12a089df95a36c427af85e20e",
+      "decoded_rgb_sha256": "56432f3a331b2d42977f7432aff71d99a41cc7a9609bd4dbc702fc76e3b7b14b",
+      "rgb_clips_hashed": 2000,
+      "rgb_t0_mismatches": 0,
+      "root_id_set_sha256": "095136a4ae7b53b11017a97982578869ec3b44cc965deb8b8b7178f49e1ccf39"
+    },
+    "val": {
+      "split": "val",
+      "n_histories": 400,
+      "n_manifest_rows": 400,
+      "manifest_label_id_mismatch_count": 0,
+      "n_roots": 200,
+      "incomplete_roots_count": 0,
+      "bad_lateral_pairs_count": 0,
+      "ids_sha256": "3c119e84c36ce1238bcc930bdabae2fd3b85de5e6fad6c1f311b1434c3abed67",
+      "physics_sha256": "4da852ce64e1167447b7c847627b596d92a9fbfd7a25f952a89d00fe22a2fd62",
+      "labels_sha256": "7e6f481268886e6c53922c065cfaa4c1551f511e72d238793af5caa98523ed27",
+      "action_success_matrix_sha256": "f374f670ce4e8a964dd76367ad9ca20ae8e7c18c50567f50818517e0a640183c",
+      "decoded_rgb_sha256": "724488dee13fd346b11fa090a87bdedadcaf33ae7959ddc5b9975b08da853c1f",
+      "rgb_clips_hashed": 400,
+      "rgb_t0_mismatches": 0,
+      "root_id_set_sha256": "cd1af858c0b2cce6b421f23f239565f8dbacaca71476ca2a95819ecdca72e8bf"
+    }
+  }
+}

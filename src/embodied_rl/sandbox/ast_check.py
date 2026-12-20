@@ -59,7 +59,16 @@ FORBIDDEN_ATTRS = frozenset(
 )
 
 _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?([^\n]*)\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_OPEN_FENCE_RE = re.compile(r"^[ \t]*```(?:python|py)?([^\n]*)\n", re.MULTILINE | re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def has_unclosed_code_fence(raw_text: str) -> bool:
+    """Return True when the output opened a ```python fence but hit max_tokens before closing it."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text)
+    if _CODE_BLOCK_RE.search(cleaned) is not None or _CODE_BLOCK_RE.search(raw_text) is not None:
+        return False
+    return _OPEN_FENCE_RE.search(cleaned) is not None
 
 
 def parse_code_intent(raw_text: str) -> tuple[str, str]:

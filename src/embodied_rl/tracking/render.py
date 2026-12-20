@@ -126,14 +126,19 @@ class OffscreenMuJoCoRenderer:
 
         raise RuntimeError("No offscreen OpenGL backend available for 3D MuJoCo rendering.")
 
-    def render(self, data: mujoco.MjData) -> np.ndarray:
+    def render(self, data: mujoco.MjData, *, camera: str | None = None) -> np.ndarray:
+        cam_name = camera or self.camera
         if self._renderer is not None:
-            self._renderer.update_scene(data, camera=self.camera)
+            self._renderer.update_scene(data, camera=cam_name)
             return self._renderer.render().copy()
 
         assert self._cgl_ctx is not None and self._mjr_ctx is not None
         assert self._scene is not None and self._opt is not None and self._cam is not None
         assert self._viewport is not None and self._rgb_buf is not None
+        cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, cam_name)
+        if cam_id >= 0:
+            self._cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+            self._cam.fixedcamid = cam_id
         self._cgl_ctx.make_current()
         mujoco.mjv_updateScene(
             self.model,

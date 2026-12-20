@@ -82,6 +82,10 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 mkdir -p runs
 
+# shellcheck source=scripts/_check_colab_account.sh
+source "$REPO_ROOT/scripts/_check_colab_account.sh"
+_load_and_verify_colab_account "$REPO_ROOT" "$COLAB_BIN"
+
 LIVE_LOG="runs/${RUN_NAME}_colab.log"
 OUT_TAR="/tmp/embodied_run_out_${SESSION}.tar.gz"
 TMP_SYNC="/tmp/embodied_live_sync_${SESSION}.tar.gz"

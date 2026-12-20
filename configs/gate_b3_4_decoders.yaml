@@ -1,0 +1,69 @@
+# B3.4-2B-R, step 3: offline motor decoders on the read-out pilot (docs/GATE_B3_4_2R_DECODERS_ONTWERP.md).
+# Fixed before any decoder is fitted on all training questions or measured on the official ones. `select` records the
+# hash of this file, the design, the script and the decoder module; `evaluate` refuses when any of them changed since.
+
+extract_config: configs/gate_b3_4_extract.yaml
+extract_run: runs/b3/qwen35/b3_4_extract_1797586947_3cffb65e
+expected_trainable_sha256: 7630ac343d89aa4568c6767255a4695d5c0d0862898fe18c6b53d09f4b96c9c1
+design: docs/GATE_B3_4_2R_DECODERS_ONTWERP.md
+
+seed: 101
+
+# Five folds of whole scenes. Every decoder fits on all training questions of its folds; the CV scores only the relation
+# questions of relation scenes, the only kind `official` has.
+cv:
+  folds: 5
+  scored: {kind: relation, scene_kind: relation}
+  primary_margin: 0.01        # Less than 1 point below the best: the simpler decoder is primary.
+
+# Penalty = lambda x trace(X'X) / n on standardized features. The motion classifier and the push regressions each get
+# their own: the classifier on CV accuracy of the motion, the regressions on CV success with the predicted motion.
+ridge:
+  log10_lambdas: [-3.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0]
+  extension_steps: 2          # One decade more, once, on the side where the best core value lies on the edge.
+
+# Hidden states per question (the readout's names). D4 and D6 use all six; D5 adds the visual summary.
+features:
+  D1: [motor_last]
+  D2: [motor_last]
+  D3: [motor_last]
+  D4: [motor_last, name_last, motor_L16, name_L16, motor_L24, name_L24]
+  D5: [motor_last, name_last, motor_L16, name_L16, motor_L24, name_L24]
+  D6: [motor_last, name_last, motor_L16, name_L16, motor_L24, name_L24]
+  R1: [name_L16]              # Before the motor token and the first LoRA layer: the frozen model alone.
+
+# D5: per clip the means over the 12 columns of time step 4 and of step 4 - step 1, so the 12 rows stay (the block
+# moves along the rows). Each block of 12 x 2,560 goes to `pca_components` axes, fitted on the training clips.
+visual:
+  time_steps: 4
+  rows: 12
+  columns: 12
+  pca_components: 256
+
+# D2: a new head as the pilot's (MotorLatentEncoder + Intercept1DActionDecoder, its motor loss), constant learning rate.
+pilot_head:
+  latent_dim: 256
+  offset_scale_mm: 144.0
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
+  batch: 128
+  epochs: 20
+  grad_clip: 1.0
+  offset_weight: 0.5
+  smooth_l1_beta: 0.1
+
+# D6: a small MLP on the PCA of the D4 features. The weight decay is chosen on CV success.
+mlp:
+  pca_components: 512
+  hidden: 512
+  dropout: 0.1
+  lr: 1.0e-3
+  batch: 256
+  epochs: 30
+  weight_decays: [1.0e-4, 1.0e-2]
+  offset_scale_mm: 144.0
+  smooth_l1_beta: 0.1
+
+# The decision on the primary decoder's official success (see `decide` in src/embodied_rl/b3/decoders.py).
+decision:
+  thresholds: [0.25, 0.40, 0.60]

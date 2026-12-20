@@ -1,7 +1,7 @@
 # EmbodiedRL — Empirical Results & Engineering Research Log
 
 > **Hardware:** MacBook Air M5 (Apple M5, 10 CPU cores, 24 GB Unified Memory, 153 GB/s bandwidth, macOS 26.5.2, Python 3.12.13, `mujoco==4.1.0`, `mlx==0.32.5`, `mlx-lm==0.32.2`)  
-> **Companion Documents:** [RESEARCH.md](file:///Users/serso/Documents/repos/personal/EmbodiedRL/RESEARCH.md) · [ARCHITECTURE.md](file:///Users/serso/Documents/repos/personal/EmbodiedRL/ARCHITECTURE.md)
+> **Companion Documents:** [RESEARCH.md](RESEARCH.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ---
 

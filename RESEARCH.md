@@ -1,6 +1,6 @@
 # EmbodiedRL — Phase 0: Literature & Feasibility Research
 
-> **Status:** Phase 0 Research Report (Updated with Phase 1–5 Empirical Findings — see [EXPERIMENTS.md](file:///Users/serso/Documents/repos/personal/EmbodiedRL/EXPERIMENTS.md))  
+> **Status:** Phase 0 Research Report (Updated with Phase 1–5 Empirical Findings — see [EXPERIMENTS.md](EXPERIMENTS.md))  
 > **Date:** December 2026  
 > **Target Local Hardware:** MacBook Air (Apple M5, 10 CPU cores, 24 GB Unified Memory, macOS 26.5.2)
 

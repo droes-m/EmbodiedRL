@@ -1,0 +1,60 @@
+# B3.3b: one controlled comparison of four phrasings, fixed before the run (Astra's review of B3.3, 17 December 2026).
+# The robot sentence (P0) found no clip fully right in B3.3, the direct question (P1) 59%. P2 adds the description of the
+# scene to the robot sentence; P3 drops the push. P2 is the registered new candidate. No other phrasings are added after
+# the results are known. Same questions, readout and limits as B3.3 v2 (configs/gate_b3_qwen35_v2.yaml), on 100 relation
+# scenes of val that no question has used: val_relation_00200 to 00299 (the visual probes of B3.3 did use them).
+
+job_commands: [prompts]
+stage_max_seconds: {prompts: 3300}
+test_files: [tests/test_b3_qwen35.py, tests/test_b3_4.py]
+# flash-linear-attention: 28 of 28 answers equal to the PyTorch reference (kernel test, 17 December 2026), and B3.4 trains
+# with it. No `kernels` package, so no kernels of the Hub.
+extra_packages: ["flash-linear-attention==0.6.1", "fla-core==0.6.1"]
+
+experiment_version: "b3_3b_v1"
+dataset_config: "configs/gate_b3.yaml"
+expected_dataset_hash: "d69d94dc2556"
+expected_labels_sha256:
+  train: "0def4fbf8014b349579a2790f3e526f011ab4dc8a9b3e67c9f5152c76daf856e"
+  val: "2c418e08d12f7c40ef7fe698fe98eab7ac5b37140b21e1b6961328fa2b462317"
+
+model:
+  llm_id: "Qwen/Qwen3.5-4B"
+  revision: "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+  shown_fps: 2.0
+  transformers_version: "5.27.0"
+  reference_input_ids: "configs/b3_qwen35_reference.json"
+
+questions:
+  relation_scenes_from: 200
+  relation_scenes: 100
+  batch_size: 8
+  suffix: "bottom, middle or top? Answer with one word."
+  # In this order, so the registered candidate comes first if time runs out.
+  phrasings: [scene_instruction, instruction, target, direct]
+  scene_instruction:                 # P2, the registered candidate
+    color: "Three coloured zones lie above each other. {instruction} Which zone is the target: "
+    relation: "Three coloured zones lie above each other. {instruction} Which zone is the target: "
+  instruction:                       # P0, the robot sentence of B3.3
+    color: "{instruction} Which zone is the target: "
+    relation: "{instruction} Which zone is the target: "
+  target:                            # P3, without the push
+    color: "The target is the {color} zone. Which zone is the target: "
+    relation: "The target is the zone directly {direction} the {color} one. Which zone is the target: "
+  direct:                            # P1, the direct question of B3.3
+    color: "Three coloured zones lie above each other. Which zone is {color}: "
+    relation: "Three coloured zones lie above each other. Which zone is directly {direction} the {color} one: "
+  # P2 decides: it must pass every limit of B3.3 below. P0 stays reported next to it.
+  primary_phrasing: scene_instruction
+  min_pairs_right: 0.5
+  min_same_clip_right: 0.25
+  n_bootstrap: 10000
+
+# Estimate: 4 phrasings x about 2,400 prompts at 4 per second, 40 minutes.
+budget:
+  required_gpu: "L4"
+  estimated_cu_per_hour: {L4: 2.75}
+  target_cu: 2.0
+  hard_max_cu: 2.9
+  max_runtime_s: 3780
+  shutdown_margin_s: 240

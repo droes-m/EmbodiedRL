@@ -32,3 +32,5 @@ data/
 .vscode/
 .idea/
 .uv-cache/
+.embodied_account
+.embodied_rclone.conf

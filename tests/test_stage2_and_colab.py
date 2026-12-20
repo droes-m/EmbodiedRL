@@ -20,13 +20,22 @@ from embodied_rl.train.torch_grpo import TorchGRPOTrainer, has_token_repetition_
 
 def test_2a_peg_in_hole_curriculum_levels() -> None:
     easy = generate_task("arm3d_peg_in_hole", seed=500, split="train", difficulty="easy", k_eval_seeds=4)
+    med = generate_task("arm3d_peg_in_hole", seed=500, split="train", difficulty="medium", k_eval_seeds=4)
     std = generate_task("arm3d_peg_in_hole", seed=500, split="train", difficulty="standard", k_eval_seeds=4)
     hard = generate_task("arm3d_peg_in_hole", seed=500, split="train", difficulty="hard", k_eval_seeds=4)
 
     assert 0.011 <= easy.physics_params["clearance"] <= 0.015
+    assert 0.007 <= med.physics_params["clearance"] <= 0.009
     assert 0.004 <= std.physics_params["clearance"] <= 0.006
     assert 0.003 <= hard.physics_params["clearance"] <= 0.005
-    assert easy.physics_params["clearance"] > std.physics_params["clearance"] > hard.physics_params["clearance"]
+    assert (
+        easy.physics_params["clearance"]
+        > med.physics_params["clearance"]
+        > std.physics_params["clearance"]
+        > hard.physics_params["clearance"]
+    )
+    assert "peg_radius" in easy.prompt
+    assert "do NOT output joint angles" in easy.prompt
 
     ref_easy = evaluate_controller(REFERENCE_ARM3D_PEG_CODE, easy)
     assert ref_easy.valid and ref_easy.success_rate >= 0.75
@@ -276,6 +285,48 @@ def test_dashboard_error_summary_and_sandbox_alert(tmp_path) -> None:
     payload2 = _load_run_payload(run_dir)
     assert payload2["error_summary"]["total_crashes"] == 1
     assert payload2["error_summary"]["top_errors"][0]["is_infra"] is True
+
+
+def test_truncated_unclosed_fence_and_peg_decomposed_shaping() -> None:
+    from embodied_rl.sandbox import has_unclosed_code_fence
+
+    spec = generate_task("arm3d_peg_in_hole", seed=88, split="val", difficulty="standard", k_eval_seeds=2)
+
+    # 1) Unclosed python fence must report `truncated_code` instead of misleading SyntaxError at line 1
+    truncated_out = "I'll write a controller:\n```python\nclass Controller:\n    def reset(self, task_info):\n        self.x = 1"
+    assert has_unclosed_code_fence(truncated_out) is True
+    res_trunc = evaluate_controller(truncated_out, spec)
+    assert not res_trunc.valid
+    assert res_trunc.error_type == "truncated_code"
+    assert "max_tokens" in (res_trunc.error_message or "")
+
+    # Closed fence must NOT trigger unclosed-fence error
+    closed_out = "```python\nclass Controller:\n    def reset(self, task_info):\n        pass\n    def act(self, obs):\n        return [0.0, 0.0, 0.0]\n```"
+    assert has_unclosed_code_fence(closed_out) is False
+
+    # 2) Free-air hover above socket rim must score <= 0.21 (eliminates old 0.40 hover local optimum)
+    hover_code = """
+import numpy as np
+class Controller:
+    def reset(self, task_info):
+        self.hole = np.array(task_info["hole_pos_est"], dtype=float)
+        self.peg_r = float(task_info["peg_radius"])
+    def act(self, obs):
+        ee = np.array(obs["ee_pos"], dtype=float)
+        target = np.array([self.hole[0], self.hole[1], 0.080])
+        err = (target - ee) / 0.025
+        return np.clip(err, -1.0, 1.0).tolist()
+"""
+    res_hover = evaluate_controller(hover_code, spec)
+    assert res_hover.valid and res_hover.success_rate == 0.0
+    assert res_hover.mean_reward <= 0.21
+    assert res_hover.episodes[0].contact_class == "above_rim"
+    assert res_hover.episodes[0].min_ee_z is not None and res_hover.episodes[0].min_ee_z >= 0.065
+
+    fb = format_simulator_feedback(res_hover, spec)
+    assert "z<=0.038m" in fb
+    assert "above_rim" in fb
+    assert "Fz=" in fb and "Fxy=[" in fb
 
 
 

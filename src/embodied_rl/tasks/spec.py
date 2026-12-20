@@ -8,7 +8,7 @@ from typing import Literal
 
 TaskFamily = Literal["planar_reach", "planar_push", "two_link_arm", "arm3d_reach", "arm3d_peg_in_hole"]
 TaskSplit = Literal["train", "val", "test_id", "test_ood"]
-TaskDifficulty = Literal["easy", "standard", "hard"]
+TaskDifficulty = Literal["easy", "medium", "standard", "hard"]
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,8 @@ class EpisodeResult:
     peak_force_n: float = 0.0
     task_trace: tuple[str, ...] = ()
     debug_logs: tuple[str, ...] = ()
+    min_ee_z: float | None = None
+    contact_class: str = ""
 
 
 @dataclass(frozen=True)

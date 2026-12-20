@@ -1,0 +1,152 @@
+# Gate B2.1 — Frozen Qwen3-4B Direct Action Policy (Modular Dual-Stream Architecture)
+# Reference specification: docs/GATE_B2_IMPLEMENTATIEPLAN.md (v1.1 after Astra pre-implementation review)
+#
+# CRITICAL (P0.3C): `experiment_version` is strictly decoupled from `dataset_config` (`configs/gate_b1.yaml`)
+# so Gate B2 reuses the exact authoritative Gate B1 dataset (`932a8ea02942`) and Drive V-JEPA 2.1 caches (0 CU).
+
+experiment_version: "b2_v0.1"
+dataset_config: "configs/gate_b1.yaml"
+expected_dataset_hash: "932a8ea02942"
+canonical_reference_path: "configs/gate_b1_canonical_splits.json"
+runs_root: "runs/b2"
+
+# P0.3 pre-pinned authoritative hashes from trusted Colab x86_64 B1 splits & Drive V-JEPA 2.1 `full` caches
+pinned_references:
+  require_pinned_references: true
+  train_selected_root_ids_sha256: "31cabd678dfd19df3ba6f343ebb848ae617e59da4627cb372344990b3937d640"
+  train_selected_history_ids_sha256: "ca39dc59dad7dfca51ec74ba3164497549cef1add3bb5d4c70f0b523094dfde2"
+  train_selected_action_success_matrix_sha256: "7500a9b7bba96352f89902261dc266d63c23cc8c0a787f399ac4f3a181337dcc"
+  val_action_success_matrix_sha256: "f374f670ce4e8a964dd76367ad9ca20ae8e7c18c50567f50818517e0a640183c"
+  train_full_manifest_fingerprint: "19064cfe47a1eb2e"
+  train_full_shards_sha256: "98f7988fdcc3253819c4bb262218b26ceebf91c825cfe850ebe95b29356000f0"
+  val_full_manifest_fingerprint: "6b63058cee5b8c57"
+  val_full_shards_sha256: "a2a7a0e897fb6cfae990a7c9208415f50b5e16e4189919a91f604b6df948b192"
+
+model:
+  variant: "b2.1"
+  llm_id: "Qwen/Qwen3-4B"
+  # Optional exact HF commit pins; resolved runtime commit hash is always recorded in run_meta.json
+  llm_revision: null
+  tokenizer_revision: null
+  hidden_size: 2560
+  freeze_llm: true
+  use_cache: false
+  projector_mid_dim: 512
+  motor_latent_dim: 256
+  decoder_type: "intercept_1d"
+  n_actions: 49
+  offset_scale_mm: 144.0
+  max_seq_len: 256
+
+prompts:
+  # Primary A0 training & evaluation templates (template 0 = primary eval; template 1 = robustness control)
+  goal_train:
+    - "Push the moving block so it crosses the {zone_phrase}."
+    - "Intercept the block and send it through the {zone_phrase}."
+  zone_phrases_train:
+    upper: "upper green zone"
+    lower: "lower green zone"
+
+  # Symmetric A1 unseen natural-language conditions (zero-shot eval only, NEVER seen during training)
+  # Each condition uses identical sentence structure for upper vs lower to prevent length/syntax shortcuts.
+  paraphrase_conditions:
+    A1a_synonyms:
+      template: "Deflect the orange object into the {zone_phrase}."
+      zones:
+        upper: "top green target"
+        lower: "bottom green target"
+    A1b_spatial_relation:
+      template: "Deflect the orange object into {zone_phrase}."
+      zones:
+        upper: "the target above the other one"
+        lower: "the target below the other one"
+    A1c_image_reference:
+      template: "Deflect the orange object into {zone_phrase}."
+      zones:
+        upper: "the target nearest the top edge"
+        lower: "the target nearest the bottom edge"
+
+  # Prepared for future language-vs-code ablation (NOT trained in B2.1 pilot)
+  goal_code:
+    template: "Execute the push for {zone_phrase}."
+    zones:
+      upper: "target Z1"
+      lower: "target Z2"
+
+  # Text-only regression questions to verify 100% untouched pretrained Qwen lm_head
+  language_regression_questions:
+    - "Is 4.8 centimetres equal to 48 millimetres?"
+    - "Is Paris the capital of France?"
+    - "Is water heavier than air at room temperature?"
+    - "Is 15 greater than 42?"
+    - "Does a cube have five faces?"
+    - "Is 100 millimetres shorter than 5 centimetres?"
+
+training:
+  clip_mode: "full"
+  n_pairs: 250
+  seed: 101
+  total_updates: 750
+  micro_batch: 4        # 2 histories x 2 paired goals (upper + lower) per microbatch
+  grad_accum: 4         # 8 histories x 2 paired goals = 16 decisions per optimizer update
+  lr_projector: 1.0e-4
+  lr_motor_head: 3.0e-4 # MotorTokenBank + MotorLatentEncoder + Intercept1DActionDecoder
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.05
+  min_warmup_updates: 20
+  grad_clip: 1.0
+  loss_offset_weight: 0.5
+  smooth_l1_beta: 0.1
+  loss_obs_weight: 0.0
+  eval_updates: [250, 500]
+  checkpoint_every_updates: 150
+  intermediate_val_pairs: 32
+  train_eval_pairs: 32
+  primary_eval_batch_size: 1         # Option B: bit-for-bit repeatable single-decision eval protocol (matches robot inference)
+  diagnostic_cross_batch_size: 4     # Full-800 cross-batch (bs=4 vs bs=1) logged alongside official bs=1 repeatability parity
+
+controls:
+  # Control 1: mandatory technical coupling gate before real training (model + optimizer reset afterward)
+  smoke_n_solvable_decisions: 32
+  smoke_max_updates: 120
+  smoke_min_overfit_success: 0.90
+  smoke_batch_parity_pairs: 16          # 16 pairs = 32 histories x 2 goals = 64 decisions
+  smoke_batch_parity_min_match: 1.0     # Exact 64/64 required for >=99% on 64 decisions
+  smoke_reload_max_logit_diff: 1.0e-5
+  smoke_text_drift_max_diff: 0.0
+
+  # Control 2 & 3: final numerical & counterfactual evaluation after update 750
+  final_batch_parity_min_match: 0.99    # >= 792 / 800 on full val
+  final_batch_parity_max_success_diff_pp: 0.5
+  n_bootstrap_resamples: 10000
+  n_permutations: 10000
+  stats_seed: 42
+
+go_criteria:
+  required_complete_roots: 200
+  required_decisions: 800
+  min_batch_invariance_argmax_match: 0.99
+  max_batch_invariance_success_diff_pp: 0.5
+  min_task_success: 0.60
+  min_both_goals_disjoint_success: 0.35
+  min_adjacent_action_pair_acc: 0.65
+  min_goal_swap_advantage_pp: 20.0
+  min_video_specificity_advantage_pp: 15.0
+  # Decision-matrix diagnostic thresholds
+  overfit_min_train_success: 0.85
+  overfit_max_val_success: 0.45
+  kill_max_val_success: 0.30
+  kill_max_train_success: 0.40
+  conditional_b22_min_val_success: 0.50
+  conditional_b22_min_both_goals_disjoint: 0.25
+  conditional_b22_min_adjacent_pair_acc: 0.55
+
+budget:
+  required_gpu: "L4"
+  target_cu: 3.0
+  hard_max_cu: 5.0
+  estimated_cu_per_hour:
+    L4: 2.75
+    A100: 6.00
+  max_runtime_s: 4800
+  shutdown_margin_s: 300
