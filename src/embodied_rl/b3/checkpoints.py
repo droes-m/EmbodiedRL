@@ -60,13 +60,24 @@ def mirror_run(run_dir: Path, mirror_dir: Path) -> None:
     mirror_dir.mkdir(parents=True, exist_ok=True)
     for path in sorted([*run_dir.glob("*.json"), *run_dir.glob("*.jsonl")]):
         shutil.copyfile(path, mirror_dir / path.name)
-    found = find_checkpoint(run_dir / "checkpoints")
+    mirror_checkpoint(run_dir / "checkpoints", mirror_dir / "checkpoints")
+
+
+def mirror_checkpoint(root: Path, mirror_root: Path) -> None:
+    """Copy the latest checkpoint of `root`, check every copied file against its hash, and only then publish it in
+    `mirror_root`: a copy that stops halfway leaves the previous checkpoint as the latest one."""
+    found = find_checkpoint(root)
     if found is None:
         return
     folder, latest = found
-    target = mirror_dir / "checkpoints" / folder.name
-    shutil.copytree(folder, target, dirs_exist_ok=True)
+    target = mirror_root / folder.name
+    target.mkdir(parents=True, exist_ok=True)
     for name, expected in latest["files"].items():
-        if sha256_file(target / name) != expected:
+        if (target / name).exists() and sha256_file(target / name) == expected:
+            continue  # Copied before: never written again, so a broken copy cannot damage a good checkpoint.
+        temporary = target / f".{name}.tmp"
+        shutil.copyfile(folder / name, temporary)
+        if sha256_file(temporary) != expected:
             raise ValueError(f"The copy of {folder.name}/{name} differs from the original.")
-    _publish(mirror_dir / "checkpoints", latest)
+        temporary.replace(target / name)
+    _publish(mirror_root, latest)

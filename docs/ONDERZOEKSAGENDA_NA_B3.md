@@ -83,6 +83,19 @@ Controleer vóór een betaalde training de tokenkosten en de scheiding tussen vr
 
 **B3.3b (17 december):** de scènezin vóór de robotzin helpt niet. Zonder de duw ("The target is the zone directly below the red one.") slaagt het onaangepaste model wel voor alle grenzen. Het struikelt dus over de vorm van de robotzin, niet over de relatie. Zie [GATE_B3_3B_RESULTATEN.md](GATE_B3_3B_RESULTATEN.md).
 
+**B3.4-1 (17 december):** de Qwen3.5-policy leert de 152 vragen uit het hoofd met de klassen-uitgang (100%, de zones uit elkaar). De regressie-uitgang, de officiële duw, blijft te onnauwkeurig (22%). De klassen-uitgang werkt ook onder P3 (92%), een formulering waarop ze niet getraind is. Zie [GATE_B3_4_1_RESULTATEN.md](GATE_B3_4_1_RESULTATEN.md). Astra registreerde het als officieel FAIL voor de regressie en technisch geslaagd voor de klassen. De controles van de klassen-uitgang, gereconstrueerd zonder GPU, slagen ruim.
+
+**Open vraag uit B3.4-1:** onder P1 benoemt de policy elke zone juist. Toch duwt ze bij *up* maar 19 van de 52 keer goed, en bij *down* 44 van de 52. Een juiste benoeming garandeert dus geen juiste duw. Hoe opdracht en beweging samenkomen in het motortoken, hangt van de formulering af.
+
+**B3.4-2B (18 december):** de volledige pilot is geldig, maar haalt de criteria niet. Op nieuwe scènes haalt de policy 13,3%, tegenover 23,9% voor de V-JEPA-pilot en 46,4% voor "kent alleen de volgorde". Ze leerde vooral één duw per doelzone. Ze gebruikt de opdracht (4,6 punten), maar niet de beweging (−0,8 punten). De V-JEPA-policy deed het omgekeerde. Het motortoken draagt de bewegingsrichting (79%) en de plaats van het blok (R² 0,80) wel, maar de motorkop gebruikt ze niet. Train en validatie zijn even laag, dus volgens de vervolgtabel: eerst de optimalisatie onderzoeken. A en C wachten. Zie [GATE_B3_4_2_RESULTATEN.md](GATE_B3_4_2_RESULTATEN.md) en het [ontwerp](GATE_B3_4_2_ONTWERP.md).
+
+**Astra's review van B3.4-2B (18 december):**
+- **De NO-GO is bevestigd.** Optie 1 is uitgevoerd, zonder GPU: nieuwe motorkoppen op de bewaarde motortoestanden. Twee regressiekoppen, één per bewegingsrichting, halen 33,1% in kruisvalidatie. De uitlezing laat dus informatie liggen, maar de kwartetten blijven laag.
+- **Een hybride controle haalt 81,1% en alle criteria.** Qwen kiest daar de zone; een handgemaakte pixelmeting en een regressie doen de fysica. Dat is een positieve controle voor het motorische deel, geen bewijs over Qwens representatie.
+- **Volgende stap:** met het checkpoint van update 1.500 de motortoestanden van de trainingsclips uitlezen (±3–6 CU). Daarna offline decoders vergelijken volgens een vooraf vastgelegde beslisregel. De dataset blijft ongewijzigd.
+
+Details in [GATE_B3_4_2_RESULTATEN.md](GATE_B3_4_2_RESULTATEN.md#astras-review-18-december).
+
 **Voor zwakke doelkeuze.** In B2.2-Scale koos het model bij nieuwe zinnen bijna dezelfde duw voor beide doelen. B3.4 laat Qwen tijdens de training ook in woorden zeggen welke zone bedoeld is, bijvoorbeeld "top". De dataset bewaart bij elke vraag al de juiste zone. Nieuwe simulaties of beelden zijn niet nodig.
 
 1. Voeg bij elke trainingsvraag een aparte tekstvertakking toe met dezelfde video en opdracht. De taaluitgang van Qwen voorspelt daarin het plaatswoord. De vertakking voor de duw ziet dat antwoord niet.

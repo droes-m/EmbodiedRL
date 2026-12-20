@@ -23,6 +23,8 @@ TARGETS = {  # target: (notebook, source archive)
     "b3_3b": ("notebooks/gate_b3_3b.ipynb", "embodied_rl_src_b3_3b.tar.gz"),
     "b3_4_diagnose": ("notebooks/gate_b3_4_diagnose.ipynb", "embodied_rl_src_b3_4_diagnose.tar.gz"),
     "b3_4_overfit": ("notebooks/gate_b3_4_overfit.ipynb", "embodied_rl_src_b3_4_overfit.tar.gz"),
+    "b3_4_pilot": ("notebooks/gate_b3_4_pilot.ipynb", "embodied_rl_src_b3_4_pilot.tar.gz"),
+    "b3_4_extract": ("notebooks/gate_b3_4_extract.ipynb", "embodied_rl_src_b3_4_extract.tar.gz"),
 }
 NEW_PATHS = (
     "configs/gate_b3_qwen35.yaml",
@@ -33,6 +35,8 @@ NEW_PATHS = (
     "configs/gate_b3_3b.yaml",
     "configs/gate_b3_4_diagnose.yaml",
     "configs/gate_b3_4_overfit.yaml",
+    "configs/gate_b3_4_pilot.yaml",
+    "configs/gate_b3_4_extract.yaml",
     "configs/b3_qwen35_reference.json",
     "scripts/gate_b3_qwen35.py",
     "scripts/diagnose_b3_qwen35.py",
@@ -40,11 +44,15 @@ NEW_PATHS = (
     "scripts/b3_4_kernels.py",
     "scripts/b3_4_overfit.py",
     "scripts/b3_4_diagnose.py",
+    "scripts/b3_4_pilot.py",
+    "scripts/b3_4_extract.py",
     "scripts/analyze_b3_3b.py",
     "scripts/colab_b3_qwen35_job.py",
     "scripts/pack_b3_qwen35.py",
     "tests/test_b3_qwen35.py",
     "tests/test_b3_4.py",
+    "tests/test_b3_4_pilot.py",
+    "tests/test_b3_4_extract.py",
 )
 
 
@@ -60,7 +68,9 @@ def main() -> int:
     out_tar = args.out_dir / src_tar_name
     src = pack_b2_src_tar.pack_b2_archive(args.repo_root, out_tar, include_paths=(*SOURCE_PATHS, *NEW_PATHS))
     result = pack_b2_src_tar.verify_archive_in_empty_tempdir(
-        out_tar, extra_pythonpath=args.extra_pythonpath, tests=("tests/test_b3_qwen35.py", "tests/test_b3_4.py")
+        out_tar,
+        extra_pythonpath=args.extra_pythonpath,
+        tests=("tests/test_b3_qwen35.py", "tests/test_b3_4.py", "tests/test_b3_4_pilot.py", "tests/test_b3_4_extract.py"),
     )
     print(result["stdout"], result["stderr"])
     if result["returncode"] != 0:

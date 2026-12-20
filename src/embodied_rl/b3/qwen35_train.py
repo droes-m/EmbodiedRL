@@ -121,11 +121,18 @@ def restore_state(policy: Qwen35MotorPolicy, state: list[Any]) -> None:
 
 
 def build_optimizer(policy: Qwen35MotorPolicy, training: dict[str, Any]) -> tuple[Any, Any]:
-    """AdamW with a linear warmup, then constant learning rates, as in Control 1."""
+    """AdamW with a linear warmup. Then constant learning rates, as in Control 1 (B3.4-0 and B3.4-1, whose configs have
+    no `schedule`), or with `schedule: warmup_cosine` the cosine decay to 0 at `total_updates` of the V-JEPA pilot."""
     import torch
 
+    from embodied_rl.b2.train import _build_warmup_cosine_scheduler
+
     optimizer = torch.optim.AdamW(policy.parameter_groups(training), weight_decay=training["weight_decay"])
-    warmup = training["warmup_updates"]
+    warmup, schedule = training["warmup_updates"], training.get("schedule", "constant")
+    if schedule == "warmup_cosine":
+        return optimizer, _build_warmup_cosine_scheduler(optimizer, total_updates=training["total_updates"], warmup_updates=warmup)
+    if schedule != "constant":
+        raise ValueError(f"Unknown learning rate schedule {schedule!r}.")
     return optimizer, torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: min(1.0, (step + 1) / warmup))
 
 

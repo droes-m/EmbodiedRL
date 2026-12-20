@@ -1,6 +1,6 @@
 # B3.4 — ontwerp en vooraf vastgelegde criteria
 
-**17 december 2026 · B3.4-0 en diagnose: BLOCKED (geregistreerd) · B3.4-1: GO als exploratieve overfit met microbatch 1 (sectie 9) · B3.3b gedraaid**
+**17 december 2026 · B3.4-0 en diagnose: BLOCKED (geregistreerd) · B3.4-1 gedraaid: officieel niet geslaagd, de klassen-uitgang wel perfect ([resultaten](GATE_B3_4_1_RESULTATEN.md)) · B3.3b gedraaid**
 
 Aanleiding: [de resultaten van B3.3](GATE_B3_3_RESULTATEN.md) en Astra's review daarvan. Plaats in het geheel: [onderzoeksagenda, B3.4](ONDERZOEKSAGENDA_NA_B3.md).
 

@@ -1,0 +1,53 @@
+# B3.4-2B-R, step 2 (Astra's review of 18 December 2026): read out the trained pilot policy for offline motor decoders.
+# No training. Loads the checkpoint of update 1,500 of the pilot and asks every question of its training stream once
+# (22,210 distinct clip-instruction pairs) and the 4,800 official validation questions again, one at a time.
+# See scripts/b3_4_extract.py and docs/GATE_B3_4_2_RESULTATEN.md.
+
+job_commands: [b3_4_extract, b3_4_extract_verify]
+stage_max_seconds: {b3_4_extract: 9600, b3_4_extract_verify: 1800}
+test_files: [tests/test_b3_qwen35.py, tests/test_b3_4.py, tests/test_b3_4_pilot.py, tests/test_b3_4_extract.py]
+extra_packages: ["flash-linear-attention==0.6.1", "fla-core==0.6.1"]
+
+# The pilot this reads out; its config gives the model, the prompt, the questions and the dataset.
+pilot_config: "configs/gate_b3_4_pilot.yaml"
+# Equal to the pilot's config (checked); the Colab job reads these two from here.
+expected_dataset_hash: "d69d94dc2556"
+model:
+  llm_id: "Qwen/Qwen3.5-4B"
+  revision: "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+  transformers_version: "5.27.0"
+
+# The pilot run on Drive, under the Drive cache of the notebook.
+source_run: "runs_b3/qwen35/b3_4_pilot_1797536842_050c6a2a"
+
+extract:
+  source_update: 1500
+  expected_trainable_sha256: "7630ac343d89aa4568c6767255a4695d5c0d0862898fe18c6b53d09f4b96c9c1"
+  # Hidden states at the last question token and at the motor token, from the last layer (after the final norm, what
+  # the motor head reads) and at the input of these layers: 16 is the first layer with a LoRA, so its input is the
+  # frozen model's own; 24 lies halfway the LoRA layers.
+  layers: [16, 24]
+  clips_per_shard: 50               # ~150 MB per shard, most of it the 576 x 2,560 visual tokens per clip in float16.
+  # The official outputs read out again must be those of the pilot run, up to the noise of the GPU. The first attempt
+  # (18 December, 1797584017_da0ab8bb) stopped on "98% the same class": it found 94.5%, every difference a near tie.
+  # The pilot's two best logits lie a median 0.046 apart; where they lie more than 0.05 apart, 99.9% agreed. Its push
+  # success was 13.44% against 13.33%, the mean logit difference 0.018 (0.87 between questions about other clips).
+  against_pilot:
+    min_name_agreement: 0.99
+    margin: 0.05                      # The pilot's best class leads by more than this: a clear choice,
+    min_clear_class_agreement: 0.99   # which must stay the same.
+    max_success_difference: 0.01      # Push success on the 4,800 official questions, absolute.
+    max_mean_logit_difference: 0.1
+
+cache:
+  min_free_gib: 30                  # The visual tokens (11.5 GiB) and the shards (12.6 GB) on the local disk.
+
+# Estimate: 8 min to install, test and load, ~10 min to encode 4,200 clips, 27,010 questions at 0.175-0.28 s
+# (79-126 min), copies of 12.6 GB to Drive. About 2-2.5 h, 6-7 CU.
+budget:
+  required_gpu: "L4"
+  estimated_cu_per_hour: {L4: 2.75}
+  target_cu: 7.0
+  hard_max_cu: 9.0
+  max_runtime_s: 11700
+  shutdown_margin_s: 300
