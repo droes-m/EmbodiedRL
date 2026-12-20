@@ -1,8 +1,8 @@
 [project]
 name = "embodied-rl"
 version = "0.1.0"
-description = "Learning Physical Intelligence through Code and Reinforcement Learning"
-readme = "RESEARCH.md"
+description = "Teaching a pretrained language model to control a simulated robot"
+readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.14"
