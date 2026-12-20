@@ -673,7 +673,7 @@ def test_b1_p0_p1_audit_regressions(tmp_path: Path) -> None:
         sim_root = tmp_path / f"nb_sim_{len(job_rcs)}_{int(write_verified)}_{int(total_cap_s)}"
         drive_dir = sim_root / "drive_b1"
         drive_dir.mkdir(parents=True, exist_ok=True)
-        guard_sha = "6f740fbf9aa7afa130c79626b909c7bad45872c5b7a4fd2652445b99518eca58"
+        guard_sha = "abababababababababababababababababababababababababababababababab"
         (drive_dir / ".drive_owner_guard.json").write_text(json.dumps({"owner_sha256": guard_sha}), encoding="utf-8")
         src_tar = drive_dir / "embodied_rl_src.tar.gz"
         import tarfile
@@ -979,7 +979,7 @@ else:
     fake_conf.write_text("[embodied_gdrive]\ntype = drive\n", encoding="utf-8")
 
     # 1) Owner guard rejects missing & mismatched owner_sha256, accepts exact JSON owner_sha256
-    guard_sha = "6f740fbf9aa7afa130c79626b909c7bad45872c5b7a4fd2652445b99518eca58"
+    guard_sha = "abababababababababababababababababababababababababababababababab"
     guard_bytes = json.dumps({"owner_sha256": guard_sha}).encode("utf-8") + b"\n"
     with pytest.raises(RuntimeError, match="Missing Google Drive owner marker"):
         verify_rclone_drive_owner_guard("embodied_gdrive:EmbodiedRL_B1", guard_sha, config_path=fake_conf)
@@ -1252,7 +1252,7 @@ def test_b1_ranking_updates_and_eval_diagnostics() -> None:
             sim_root = Path(td)
             drive_dir = sim_root / "drive"
             drive_dir.mkdir(parents=True)
-            guard_sha = "6f740fbf9aa7afa130c79626b909c7bad45872c5b7a4fd2652445b99518eca58"
+            guard_sha = "abababababababababababababababababababababababababababababababab"
             (drive_dir / ".drive_owner_guard.json").write_text(json.dumps({"owner_sha256": guard_sha}), encoding="utf-8")
             src_tar = drive_dir / "embodied_rl_src.tar.gz"
             with tarfile.open(src_tar, "w:gz") as tf:
@@ -1262,6 +1262,7 @@ def test_b1_ranking_updates_and_eval_diagnostics() -> None:
             fake_colab = types.ModuleType("google.colab")
             fake_colab.drive = types.SimpleNamespace(mount=lambda _p: None)
             fake_colab.runtime = types.SimpleNamespace(unassign=lambda: unassigned.append(True))
+            fake_colab.userdata = types.SimpleNamespace(get=lambda _name: guard_sha)  # The Colab secret.
             fake_google = types.ModuleType("google")
             fake_google.colab = fake_colab
 

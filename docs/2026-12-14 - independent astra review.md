@@ -19,7 +19,7 @@ De eerste twee controles gebruiken de procedurele datasetgenerator zonder LLM-ba
 
 Dit zijn gemeten resultaten, geen voorspellingen over wat V-JEPA eventueel zou doen.
 
-[Download mijn reproduceerbare experimenten, scripts en ruwe resultaten](/Users/serso/.codex/visualizations/2026/12/14/01a27534-5e2f-7850-9ebb-877f688373fe/EmbodiedRL-review.zip)
+Download mijn reproduceerbare experimenten, scripts en ruwe resultaten (lokaal bestand van de review, niet in de repo)
 
 ---
 
@@ -92,7 +92,7 @@ Een diagnose na een rollout is iets anders dan online visuele feedback tijdens m
 
 ## Je hebt waarschijnlijk de verkeerde bottleneck geïdentificeerd
 
-Ik heb de bestaande [referentiecontroller](/Users/serso/Documents/repos/personal/EmbodiedRL/src/embodied_rl/eval/reference_controllers.py#L248) getest op 50 verschillende taakconfiguraties met telkens vier resets.
+Ik heb de bestaande [referentiecontroller](../src/embodied_rl/eval/reference_controllers.py#L248) getest op 50 verschillende taakconfiguraties met telkens vier resets.
 
 Daarna heb ik exact dezelfde controller opnieuw getest met deze wijziging in het geheugen.
 
@@ -146,7 +146,7 @@ Je moet die onderzoekslijn serieus nemen als concurrent van Level 2.
 
 De prompt vraagt een einddiepte van maximaal 32 mm.
 
-De [simulator](/Users/serso/Documents/repos/personal/EmbodiedRL/src/embodied_rl/sim/envs.py#L802) accepteert:
+De [simulator](../src/embodied_rl/sim/envs.py#L802) accepteert:
 
 ```python
 xy_err <= self.clearance + 0.008
@@ -239,7 +239,7 @@ Ik heb hiermee de twee belangrijkste beslissingsmetrics van 2A verslagen. De lat
 
 ### Waarom dit gebeurt
 
-Je [datasetgenerator](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/collect_vjepa_dataset.py#L194) produceert veel unieke strings, maar weinig onafhankelijke algoritmen.
+Je [datasetgenerator](../scripts/collect_vjepa_dataset.py#L194) produceert veel unieke strings, maar weinig onafhankelijke algoritmen.
 
 Een andere gain of variabelenaam maakt een programma uniek voor SHA-256. De onderliggende controlestrategie blijft grotendeels dezelfde.
 
@@ -255,7 +255,7 @@ Het levert nauwelijks bewijs van fysische verbeelding.
 
 ## Probleem 2 — Je counterfactual ranking is te gemakkelijk
 
-Je [rankingfunctie](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/train_vjepa_gate1.py#L109) verwijdert paren met een rewardverschil kleiner dan 0,25.
+Je [rankingfunctie](../scripts/train_vjepa_gate1.py#L109) verwijdert paren met een rewardverschil kleiner dan 0,25.
 
 Op seed 2026 bleven 117 van de 132 paren over.
 
@@ -294,7 +294,7 @@ Een probabilistische voorspelling blijft mogelijk, maar een exacte voorspelling 
 
 ## Probleem 4 — `z_hat.detach()` bewijst geen imagination
 
-In je [modelimplementatie](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/train_vjepa_gate1.py#L579) delen de visual decoder en de outcome head dezelfde verborgen representatie.
+In je [modelimplementatie](../scripts/train_vjepa_gate1.py#L579) delen de visual decoder en de outcome head dezelfde verborgen representatie.
 
 ```python
 dz_hat = self.out_vis(h_fut)
@@ -359,7 +359,7 @@ Maar je huidige experiment kan opnieuw slagen via shortcuts.
 
 ## Probleem 1 — Je anomalielabel bevat een deel van je voorspeller
 
-In de [collector](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/collect_vjepa_dataset.py#L419) geldt onder andere:
+In de [collector](../scripts/collect_vjepa_dataset.py#L419) geldt onder andere:
 
 ```python
 mean_cmd[2] < -0.10
@@ -367,7 +367,7 @@ mean_cmd[2] < -0.10
 
 Pas dan kan een voorbeeld als `rim_snag` gelabeld worden.
 
-Je [surprise-score](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/train_vjepa_gate1.py#L1209) wordt vervolgens vermenigvuldigd met:
+Je [surprise-score](../scripts/train_vjepa_gate1.py#L1209) wordt vervolgens vermenigvuldigd met:
 
 ```python
 down_cmd = np.maximum(0.0, -act[:, 2])
@@ -444,7 +444,7 @@ Bewaar per macrotransitie minstens de maximale contactkracht en de contactduur o
 
 ## Probleem 4 — Free-space training garandeert geen surprise
 
-Je [onderzoeksplan](/Users/serso/Documents/repos/personal/EmbodiedRL/docs/VJEPA2_IMAGINATION_PLAN.md#L69) stelt dat het free-space model bij een neerwaarts commando altijd neerwaartse beweging zal voorspellen.
+Je [onderzoeksplan](VJEPA2_IMAGINATION_PLAN.md#L69) stelt dat het free-space model bij een neerwaarts commando altijd neerwaartse beweging zal voorspellen.
 
 Daar bestaat geen garantie voor.
 
@@ -535,7 +535,7 @@ Zonder expliciete geometrische informatie moet het model zelfstandig afleiden:
 
 Quadrant pooling en gedeelde attention lossen die ambiguïteit niet op.
 
-Je daadwerkelijke jitter is bovendien kleiner dan je beschrijving suggereert. Voor `wrist_cam` en `socket_closeup` gebruikt de [collector](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/collect_vjepa_dataset.py#L355) een schaalfactor van 0,4. Dat komt neer op ongeveer ±1 cm en ±1,4°.
+Je daadwerkelijke jitter is bovendien kleiner dan je beschrijving suggereert. Voor `wrist_cam` en `socket_closeup` gebruikt de [collector](../scripts/collect_vjepa_dataset.py#L355) een schaalfactor van 0,4. Dat komt neer op ongeveer ±1 cm en ±1,4°.
 
 Ik heb ook de camerageometrie bij reset gecontroleerd.
 
@@ -577,7 +577,7 @@ act(obs) -> [dx, dy, dz]
 
 werkt doordat je simulator een aanzienlijke hoeveelheid robotica voor de agent uitvoert.
 
-Je [interne controller](/Users/serso/Documents/repos/personal/EmbodiedRL/src/embodied_rl/sim/envs.py#L592) verzorgt onder meer:
+Je [interne controller](../src/embodied_rl/sim/envs.py#L592) verzorgt onder meer:
 
 - Damped least-squares inverse kinematics.
 - Verticale uitlijning van de peg.
@@ -612,7 +612,7 @@ Voor humanoïden, mobiele robots en dexterous hands heb je een andere actieabstr
 
 Tijdens deze review was de meest recente lokale Colab-log beschikbaar tot en met stap 36 van de geplande 40.
 
-Ik heb de volledige beschikbare [metrics.jsonl](/Users/serso/Documents/repos/personal/EmbodiedRL/runs/20261214_131259_colab_l4_3d_t3_40s_full/metrics.jsonl) geaggregeerd.
+Ik heb de volledige beschikbare [metrics.jsonl](../runs/20261214_131259_colab_l4_3d_t3_40s_full/metrics.jsonl) geaggregeerd.
 
 | Metric | Reach | Peg-in-hole |
 |---|---:|---:|
@@ -692,7 +692,7 @@ Dat verklaart waarom je technische validiteit kan stijgen terwijl insertiesucces
 
 ### Een bijkomend probleem in je multi-turn credits
 
-Je [advantageberekening](/Users/serso/Documents/repos/personal/EmbodiedRL/src/embodied_rl/train/base.py#L125) onderscheidt Turn 1 en alle latere turns.
+Je [advantageberekening](../src/embodied_rl/train/base.py#L125) onderscheidt Turn 1 en alle latere turns.
 
 Bij drie turns delen Turn 2 en Turn 3 dus grotendeels hetzelfde uiteindelijke voordeel.
 
@@ -700,7 +700,7 @@ Een nuttige diagnostische probe en een daaropvolgende mislukte reparatie kunnen 
 
 Je leert daardoor onvoldoende welke probe daadwerkelijk informatie opleverde.
 
-Daarnaast wordt in de [validatie](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/train_rl.py#L382) de beste uitkomst van Turn 1 en de laatste turn geselecteerd met behulp van hun evaluatiereward.
+Daarnaast wordt in de [validatie](../scripts/train_rl.py#L382) de beste uitkomst van Turn 1 en de laatste turn geselecteerd met behulp van hun evaluatiereward.
 
 Dat introduceert een orakelselectie wanneer dezelfde evaluatieseeds worden gebruikt om de winnaar te kiezen en zijn prestatie te rapporteren.
 
@@ -891,7 +891,7 @@ Deze zou ik oplossen vóór je GPU-compute uitgeeft.
 | P1 | Framegewijze metingen zijn sterk gecorreleerd | Bereken onzekerheidsintervallen per episode en programmafamilie |
 | P1 | Quadrant pooling kan millimeterinformatie uitmiddelen | Vergelijk lokale ROI-features met de globale pooling |
 
-De huidige [automatische GO-logica voor 2A](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/train_vjepa_gate1.py#L763) en [die voor 2B](/Users/serso/Documents/repos/personal/EmbodiedRL/scripts/train_vjepa_gate1.py#L1279) wijken op enkele punten af van je geschreven onderzoeksplan.
+De huidige [automatische GO-logica voor 2A](../scripts/train_vjepa_gate1.py#L763) en [die voor 2B](../scripts/train_vjepa_gate1.py#L1279) wijken op enkele punten af van je geschreven onderzoeksplan.
 
 En nog een conceptuele correctie. Random-code-AUROC hoeft niet exact 0,50 te zijn zolang `z0` en de taakfamilie nog voorspellende informatie bevatten. In mijn eigen procedurele controle behaalde alleen de taakfamilie al 0,557 AUROC op seed 2026.
 
@@ -1057,4 +1057,4 @@ Als je daarin slaagt, heb je een reden om te onderzoeken hoeveel van die fysisch
 
 **Uitgevoerde verificatie.** Lokale code op `4f0aac8`, MuJoCo 4.1.0, drie procedurele datasetseeds, 200 gepaarde configuraties per moeilijkheidsgraad, aanvullende contact- en cameracontroles en twee geslaagde bestaande pytest-tests. De Colab-analyse omvat de beschikbare resultaten tot stap 36. Ik heb geen V-JEPA-model getraind, geen GPU-budget verbruikt en geen repositorybestanden gewijzigd. De resultaten met procedurele programma's moeten nog afzonderlijk worden getoetst op werkelijk door LLM's gegenereerde controllers.
 
-[Experimenten en resultaten downloaden](/Users/serso/.codex/visualizations/2026/12/14/01a27534-5e2f-7850-9ebb-877f688373fe/EmbodiedRL-review.zip) · [Ruwe meetresultaten](/Users/serso/.codex/visualizations/2026/12/14/01a27534-5e2f-7850-9ebb-877f688373fe/review_checks.txt) · [Onderzoeksmethode](/Users/serso/.codex/visualizations/2026/12/14/01a27534-5e2f-7850-9ebb-877f688373fe/README.md)
+Experimenten en resultaten downloaden (lokaal bestand van de review, niet in de repo) · Ruwe meetresultaten (lokaal bestand van de review, niet in de repo) · Onderzoeksmethode (lokaal bestand van de review, niet in de repo)

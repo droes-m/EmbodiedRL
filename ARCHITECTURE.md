@@ -3,7 +3,7 @@
 > **Next experiment · 2026-12-14** — [Gate B1 implementation plan (NL)](docs/GATE_B1_IMPLEMENTATIEPLAN.md). Architecture B connects frozen V-JEPA 2.1 to pretrained Qwen3-4B. The proposal below describes the earlier code synthesis track.
 
 > **Status:** Phase 0 Architecture Proposal (Pre-Implementation)  
-> **Companion Document:** [RESEARCH.md](file:///Users/serso/Documents/repos/personal/EmbodiedRL/RESEARCH.md)  
+> **Companion Document:** [RESEARCH.md](RESEARCH.md)  
 > **Design Philosophy:** Minimal abstractions, strict trust boundaries, deterministic simulation, backend-agnostic RL training (Apple Silicon MLX locally → NVIDIA GPU clusters without rewriting simulation or evaluation).
 
 ---
